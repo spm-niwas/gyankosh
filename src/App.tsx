@@ -146,7 +146,7 @@ export default function App() {
 
   useEffect(() => {
     void testConnection();
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    const unsub = onAuthStateChanged(auth, (user) => {
       if (!user) {
         setFirebaseUid(null);
         setAuthUser(LOGGED_OUT_USER);
@@ -157,13 +157,29 @@ export default function App() {
         return;
       }
 
-      try {
-        const profile = await ensureUserProfile(user);
-        setFirebaseUid(user.uid);
-        setAuthUser(profile);
-      } finally {
-        setAuthReady(true);
-      }
+      const email = user.email || '';
+      const fallbackRole =
+        user.emailVerified && email.toLowerCase() === 'director@spmniwas.in'
+          ? 'Admin'
+          : 'Logged In User';
+
+      setFirebaseUid(user.uid);
+      setAuthUser({
+        loggedIn: true,
+        name: user.displayName || email.split('@')[0] || 'Researcher',
+        email,
+        avatarUrl: user.photoURL || '',
+        role: fallbackRole
+      });
+      setAuthReady(true);
+
+      void ensureUserProfile(user)
+        .then((profile) => {
+          setAuthUser(profile);
+        })
+        .catch((err) => {
+          console.error('Background profile sync warning:', err);
+        });
     });
     return () => unsub();
   }, []);
