@@ -1,0 +1,436 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL HARDENED PRIMITIVES
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'director@spmniwas.in'
+      );
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (Synchronized with firebase-blueprint.json)
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'avatarUrl', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'avatarUrl', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.avatarUrl is string && data.avatarUrl.size() <= 500
+        && data.role is string && data.role.size() <= 40
+        && data.role in ['Logged In User', 'In-House Staff (SPM-NIWAS)', 'Admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedLiteratureItem(data, userId, itemId, requireListId, expectedListId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'itemId', 'itemType', 'title', 'authors', 'venue',
+          'year', 'citations', 'doi', 'isOa', 'pdfUrl', 'sources', 'abstract',
+          'category', 'state', 'code', 'driveFolder', 'driveUrl', 'fileSize',
+          'lastSynced', 'keyParameters', 'createdAt', 'updatedAt'
+        ])
+        && (
+          (!requireListId && data.keys().hasOnly([
+            'id', 'ownerId', 'itemId', 'itemType', 'title', 'authors', 'venue',
+            'year', 'citations', 'doi', 'isOa', 'pdfUrl', 'sources', 'abstract',
+            'category', 'state', 'code', 'driveFolder', 'driveUrl', 'fileSize',
+            'lastSynced', 'keyParameters', 'createdAt', 'updatedAt'
+          ])) ||
+          (requireListId && data.keys().hasAll(['listId']) && data.keys().hasOnly([
+            'id', 'ownerId', 'listId', 'itemId', 'itemType', 'title', 'authors', 'venue',
+            'year', 'citations', 'doi', 'isOa', 'pdfUrl', 'sources', 'abstract',
+            'category', 'state', 'code', 'driveFolder', 'driveUrl', 'fileSize',
+            'lastSynced', 'keyParameters', 'createdAt', 'updatedAt'
+          ]) && isValidId(data.listId) && data.listId == expectedListId)
+        )
+        && isValidId(data.id)
+        && data.id == itemId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 200
+        && data.itemType in ['external', 'internal']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 600
+        && isBoundedStringList(data.authors, 25)
+        && data.venue is string && data.venue.size() <= 300
+        && data.year is int && data.year >= 0 && data.year <= 2100
+        && data.citations is int && data.citations >= 0
+        && data.doi is string && data.doi.size() <= 200
+        && data.isOa is bool
+        && data.pdfUrl is string && data.pdfUrl.size() <= 1000
+        && isBoundedStringList(data.sources, 15)
+        && data.abstract is string && data.abstract.size() <= 5000
+        && data.category is string && data.category.size() <= 120
+        && data.state is string && data.state.size() <= 80
+        && data.code is string && data.code.size() <= 120
+        && data.driveFolder is string && data.driveFolder.size() <= 300
+        && data.driveUrl is string && data.driveUrl.size() <= 500
+        && data.fileSize is string && data.fileSize.size() <= 80
+        && data.lastSynced is string && data.lastSynced.size() <= 120
+        && isBoundedStringList(data.keyParameters, 20)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomList(data, userId, listId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'description', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'description', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == listId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.description is string && data.description.size() <= 600
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSearchHistory(data, userId, historyId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'query', 'exactPhrase', 'booleanMode', 'resultCount',
+          'timestamp', 'isAlert', 'lastCheckedTimestamp', 'latestPaperIds',
+          'newCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'query', 'exactPhrase', 'booleanMode', 'resultCount',
+          'timestamp', 'isAlert', 'lastCheckedTimestamp', 'latestPaperIds',
+          'newCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == historyId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.query is string && data.query.size() >= 1 && data.query.size() <= 300
+        && data.exactPhrase is bool
+        && data.booleanMode in ['AND', 'OR']
+        && data.resultCount is int && data.resultCount >= 0
+        && data.timestamp is int && data.timestamp >= 0
+        && data.isAlert is bool
+        && data.lastCheckedTimestamp is int && data.lastCheckedTimestamp >= 0
+        && isBoundedStringList(data.latestPaperIds, 100)
+        && data.newCount is int && data.newCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveDoc(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'type', 'category', 'state', 'title', 'code', 'year',
+          'authors', 'venue', 'driveFolder', 'driveUrl', 'fileSize', 'lastSynced',
+          'abstract', 'keyParameters', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'type', 'category', 'state', 'title', 'code', 'year',
+          'authors', 'venue', 'driveFolder', 'driveUrl', 'fileSize', 'lastSynced',
+          'abstract', 'keyParameters', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == docId
+        && isValidId(data.ownerId)
+        && data.type == 'internal'
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 120
+        && data.state is string && data.state.size() >= 1 && data.state.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 600
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 120
+        && data.year is int && data.year >= 1900 && data.year <= 2100
+        && isBoundedStringList(data.authors, 25)
+        && data.venue is string && data.venue.size() <= 300
+        && data.driveFolder is string && data.driveFolder.size() <= 300
+        && data.driveUrl is string && data.driveUrl.size() <= 500
+        && data.fileSize is string && data.fileSize.size() <= 80
+        && data.lastSynced is string && data.lastSynced.size() <= 120
+        && data.abstract is string && data.abstract.size() <= 5000
+        && isBoundedStringList(data.keyParameters, 20)
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRegistrationRequest(data, requestId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'mobile', 'email', 'govtType',
+          'stateUt', 'designation', 'organisation', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'mobile', 'email', 'govtType',
+          'stateUt', 'designation', 'organisation', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == requestId
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.mobile is string && data.mobile.size() >= 10 && data.mobile.size() <= 15 && data.mobile.matches('^[6-9][0-9\\s]{9,14}$')
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 200
+        && data.govtType in ['Central Govt', 'State and UT']
+        && data.stateUt is string && data.stateUt.size() <= 80
+        && data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 120
+        && data.organisation is string && data.organisation.size() >= 1 && data.organisation.size() <= 200
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // CONNECTION CHECK PATH (Startup getDocFromServer probe)
+    // =========================================================================
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // =========================================================================
+    // TRUSTED ADMIN MARKERS (Console-managed only)
+    // =========================================================================
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list, write: if false;
+    }
+
+    // =========================================================================
+    // USER PROFILES (PII Isolated) & USER SUBCOLLECTIONS
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (incoming().role == 'Logged In User' || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarUrl', 'role', 'updatedAt'])) ||
+          (isOwner(userId)
+            && incoming().email == existing().email
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarUrl', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Default Reading List Items
+      match /readingListItems/{itemId} {
+        allow get: if isValidId(userId) && isValidId(itemId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && request.auth.uid == userId && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidSavedLiteratureItem(incoming(), userId, itemId, false, '')
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidSavedLiteratureItem(incoming(), userId, itemId, false, '')
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['citations', 'isOa', 'pdfUrl', 'sources', 'abstract', 'updatedAt'])
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Custom Topic Reading Lists
+      match /customLists/{listId} {
+        allow get: if isValidId(userId) && isValidId(listId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && request.auth.uid == userId && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(listId)
+          && isOwner(userId)
+          && isValidCustomList(incoming(), userId, listId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(listId)
+          && isOwner(userId)
+          && isValidCustomList(incoming(), userId, listId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt'])
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(listId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        // Custom List Items Subcollection
+        match /items/{itemId} {
+          allow get: if isValidId(userId) && isValidId(listId) && isValidId(itemId) && (isOwner(userId) || isAdmin());
+          allow list: if isSignedIn() && request.auth.uid == userId && existing().ownerId == request.auth.uid;
+          allow create: if isVerified()
+            && isValidId(userId)
+            && isValidId(listId)
+            && isValidId(itemId)
+            && isOwner(userId)
+            && isValidSavedLiteratureItem(incoming(), userId, itemId, true, listId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/customLists/$(listId));
+          allow update: if isVerified()
+            && isValidId(userId)
+            && isValidId(listId)
+            && isValidId(itemId)
+            && isOwner(userId)
+            && isValidSavedLiteratureItem(incoming(), userId, itemId, true, listId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().id == existing().id
+            && incoming().listId == existing().listId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['citations', 'isOa', 'pdfUrl', 'sources', 'abstract', 'updatedAt'])
+            && exists(/databases/$(database)/documents/users/$(userId)/customLists/$(listId));
+          allow delete: if isVerified()
+            && isValidId(userId)
+            && isValidId(listId)
+            && isValidId(itemId)
+            && (isOwner(userId) || isAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/customLists/$(listId));
+        }
+      }
+
+      // Search History & Saved Alerts
+      match /searchHistory/{historyId} {
+        allow get: if isValidId(userId) && isValidId(historyId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && request.auth.uid == userId && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(historyId)
+          && isOwner(userId)
+          && isValidSearchHistory(incoming(), userId, historyId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(historyId)
+          && isOwner(userId)
+          && isValidSearchHistory(incoming(), userId, historyId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'resultCount', 'timestamp', 'isAlert', 'lastCheckedTimestamp',
+            'latestPaperIds', 'newCount', 'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(historyId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+
+    // =========================================================================
+    // INSTITUTIONAL DRIVE CATALOG
+    // =========================================================================
+    match /driveDocs/{docId} {
+      allow get: if isValidId(docId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true;
+      allow create: if isAdmin()
+        && isValidId(docId)
+        && isValidDriveDoc(incoming(), docId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(docId)
+        && isValidDriveDoc(incoming(), docId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'category', 'state', 'title', 'code', 'year', 'authors',
+          'venue', 'driveFolder', 'driveUrl', 'fileSize', 'lastSynced',
+          'abstract', 'keyParameters', 'isPublic', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    // =========================================================================
+    // REGISTRATION REQUESTS (PII Isolated + Terminal State Locked)
+    // =========================================================================
+    match /registrationRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(requestId)
+        && isValidRegistrationRequest(incoming(), requestId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(requestId)
+        && isValidRegistrationRequest(incoming(), requestId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+  }
+}

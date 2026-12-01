@@ -1,0 +1,4153 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Search,
+  BookOpen,
+  FolderOpen,
+  FileText,
+  Users,
+  Plus,
+  Check,
+  ExternalLink,
+  Copy,
+  Printer,
+  Download,
+  Filter,
+  Sparkles,
+  Building2,
+  Award,
+  AlertCircle,
+  CheckCircle2,
+  Loader2,
+  ChevronDown,
+  ChevronUp,
+  Trash2,
+  Menu,
+  X,
+  Database,
+  Globe,
+  HardDrive,
+  FileCheck2,
+  SlidersHorizontal,
+  ArrowRight,
+  Info,
+  BookmarkCheck,
+  Settings,
+  KeyRound,
+  LogIn,
+  LogOut,
+  ShieldCheck,
+  Library
+} from 'lucide-react';
+
+// ============================================================================
+// UTILITY FUNCTIONS & DATA HELPERS
+// ============================================================================
+
+/**
+ * Reconstructs plain text abstract from OpenAlex's inverted index format.
+ */
+function reconstructOpenAlexAbstract(invertedIndex) {
+  if (!invertedIndex || typeof invertedIndex !== 'object') return '';
+  try {
+    const words = [];
+    Object.entries(invertedIndex).forEach(([word, positions]) => {
+      if (Array.isArray(positions)) {
+        positions.forEach((pos) => {
+          words[pos] = word;
+        });
+      }
+    });
+    return words.filter(Boolean).join(' ');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Normalizes a DOI string for reliable deduplication across APIs.
+ */
+function normalizeDoi(rawDoi) {
+  if (!rawDoi) return null;
+  return rawDoi
+    .toLowerCase()
+    .replace(/^https?:\/\/(dx\.)?doi\.org\//, '')
+    .trim();
+}
+
+/**
+ * Computes a practical relevance score for a paper against the active search query.
+ * Prioritizes exact phrase matches and title keyword coverage, followed by abstract/venue/author
+ * matches, multi-source corroboration, and gentle log-scaled citation/recency tie-breakers.
+ */
+function computeRelevanceScore(paper, rawQuery) {
+  const query = (rawQuery || '').trim().toLowerCase();
+  if (!query || query.startsWith('citations of:')) {
+    return 0;
+  }
+
+  const stopWords = new Set([
+    'a',
+    'an',
+    'and',
+    'are',
+    'as',
+    'at',
+    'be',
+    'by',
+    'for',
+    'from',
+    'in',
+    'into',
+    'is',
+    'it',
+    'of',
+    'on',
+    'or',
+    'that',
+    'the',
+    'to',
+    'with'
+  ]);
+
+  const queryTokens = query
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length > 1 && !stopWords.has(tok));
+
+  const title = (paper.title || '').toLowerCase();
+  const abstract = (paper.abstract || '').toLowerCase();
+  const venue = (paper.venue || '').toLowerCase();
+  const authors = (paper.authors || []).join(' ').toLowerCase();
+
+  let score = 0;
+
+  // 1. Exact phrase matches carry strong precision weight
+  if (query.length >= 3) {
+    if (title.includes(query)) {
+      score += 45;
+    }
+    if (abstract.includes(query)) {
+      score += 18;
+    }
+  }
+
+  // 2. Meaningful keyword coverage across title, abstract, authors, and venue
+  if (queryTokens.length > 0) {
+    let titleHits = 0;
+    let abstractHits = 0;
+
+    queryTokens.forEach((token) => {
+      const inTitle = title.includes(token);
+      const inAbstract = abstract.includes(token);
+      const inAuthors = authors.includes(token);
+      const inVenue = venue.includes(token);
+
+      if (inTitle) {
+        titleHits += 1;
+        score += 16;
+      }
+      if (inAbstract) {
+        abstractHits += 1;
+        score += 6;
+      }
+      if (inAuthors) {
+        score += 10;
+      }
+      if (inVenue) {
+        score += 5;
+      }
+    });
+
+    // Reward matching a high proportion of query terms in the title
+    const titleCoverage = titleHits / queryTokens.length;
+    score += titleCoverage * 24;
+    if (titleHits === queryTokens.length) {
+      score += 14;
+    }
+
+    const abstractCoverage = abstractHits / queryTokens.length;
+    score += abstractCoverage * 8;
+  }
+
+  // 3. Multi-source corroboration & metadata completeness
+  const sourceCount = Array.isArray(paper.sources) ? paper.sources.length : 0;
+  if (sourceCount > 1) {
+    score += (sourceCount - 1) * 7;
+  }
+  if (paper.doi) {
+    score += 3;
+  }
+
+  // 4. Gentle log-scaled citation and recency tie-breakers
+  const citations = Math.max(0, Number(paper.citations) || 0);
+  score += Math.min(15, Math.log10(citations + 1) * 4.5);
+
+  const year = Number(paper.year);
+  if (Number.isInteger(year) && year >= 1990 && year <= 2100) {
+    score += Math.max(0, Math.min(8, (year - 2000) * 0.35));
+  }
+
+  return score;
+}
+
+/**
+ * Generates clean BibTeX citation string from a unified paper object.
+ */
+function generateBibTeX(item) {
+  const firstAuthor = (item.authors?.[0] || 'Unknown').split(' ').pop().replace(/[^a-zA-Z]/g, '');
+  const year = item.year || '2025';
+  const key = `${firstAuthor}${year}`;
+  const cleanTitle = (item.title || 'Untitled').replace(/[{}]/g, '');
+  const authorsStr = (item.authors || ['Unknown Author']).join(' and ');
+  return `@article{${key},
+  title = {${cleanTitle}},
+  author = {${authorsStr}},
+  journal = {${item.venue || 'WASH Research Repository'}},
+  year = {${year}}${item.doi ? `,\n  doi = {${item.doi}}` : ''}
+}`;
+}
+
+/**
+ * Generates formatted academic citations across standard styles (APA, MLA, Chicago, Harvard, IEEE, BibTeX).
+ */
+function formatCitation(item, style) {
+  const authors = item.authors?.length ? item.authors : ['Unknown Author'];
+  const year = item.year || 'n.d.';
+  const title = item.title || 'Untitled';
+  const venue = item.venue || 'WASH Research Repository';
+  const doiStr = item.doi ? `https://doi.org/${item.doi}` : '';
+
+  const formatApaAuthors = (list) => {
+    const formatted = list.map((name) => {
+      const parts = name.trim().split(/\s+/);
+      if (parts.length === 1) return parts[0];
+      const last = parts.pop();
+      const initials = parts.map((p) => `${p[0].toUpperCase()}.`).join(' ');
+      return `${last}, ${initials}`;
+    });
+    if (formatted.length === 1) return formatted[0];
+    if (formatted.length === 2) return `${formatted[0]}, & ${formatted[1]}`;
+    return `${formatted.slice(0, -1).join(', ')}, & ${formatted[formatted.length - 1]}`;
+  };
+
+  const formatMlaAuthors = (list) => {
+    const firstParts = list[0].trim().split(/\s+/);
+    const firstFormatted =
+      firstParts.length > 1
+        ? `${firstParts.pop()}, ${firstParts.join(' ')}`
+        : firstParts[0];
+    if (list.length === 1) return firstFormatted;
+    if (list.length === 2) return `${firstFormatted}, and ${list[1]}`;
+    return `${firstFormatted}, et al.`;
+  };
+
+  const formatIeeeAuthors = (list) => {
+    const formatted = list.map((name) => {
+      const parts = name.trim().split(/\s+/);
+      if (parts.length === 1) return parts[0];
+      const last = parts.pop();
+      const initials = parts.map((p) => `${p[0].toUpperCase()}.`).join(' ');
+      return `${initials} ${last}`;
+    });
+    if (formatted.length === 1) return formatted[0];
+    if (formatted.length === 2) return `${formatted[0]} and ${formatted[1]}`;
+    return `${formatted.slice(0, -1).join(', ')}, and ${formatted[formatted.length - 1]}`;
+  };
+
+  switch (style) {
+    case 'APA':
+      return `${formatApaAuthors(authors)} (${year}). ${title}. ${venue}.${doiStr ? ` ${doiStr}` : ''}`;
+    case 'MLA':
+      return `${formatMlaAuthors(authors)}. "${title}." ${venue}, ${year}${doiStr ? `, ${doiStr}` : ''}.`;
+    case 'Chicago':
+      return `${formatMlaAuthors(authors)}. "${title}." ${venue} (${year}).${doiStr ? ` ${doiStr}.` : ''}`;
+    case 'Harvard':
+      return `${formatApaAuthors(authors)}, ${year}. ${title}. ${venue}.${doiStr ? ` Available at: ${doiStr}` : ''}`;
+    case 'IEEE':
+      return `${formatIeeeAuthors(authors)}, "${title}," ${venue}, ${year}${item.doi ? `, doi: ${item.doi}` : ''}.`;
+    case 'BibTeX':
+    default:
+      return generateBibTeX(item);
+  }
+}
+
+const ITEMS_PER_PAGE = 25;
+
+// ============================================================================
+// MOCK / INITIAL DATA FOR GOOGLE DRIVE REPOSITORY & SEEDED BRIEF
+// ============================================================================
+
+const INITIAL_DRIVE_DOCS = [
+  {
+    id: 'drive-sop-01',
+    type: 'internal',
+    category: 'SOPs & Guidelines',
+    state: 'National',
+    title: 'SOP for Rural Greywater Management & Twin-Leach / Soak Pit Design',
+    code: 'SPM-NIWAS/SOP/2025/04',
+    year: 2025,
+    authors: ['Technical Engineering Division, SPM-NIWAS'],
+    venue: 'SPM-NIWAS Standard Operating Procedures',
+    driveFolder: 'SPM-NIWAS_Knowledge_Repository/SOPs',
+    driveUrl: 'https://drive.google.com/drive/folders/spm-niwas-sops',
+    fileSize: '4.2 MB (PDF)',
+    lastSynced: 'Synced via Service Account',
+    abstract:
+      'Comprehensive technical guidelines for household and community-level greywater treatment in rural Gram Panchayats under SBM-G Phase II. Covers hydraulic loading rates, silt trap sizing, soil percolation testing, and O&M protocols for high-water-table alluvial blocks.',
+    keyParameters: [
+      'Design flow: 55–70 LPCD greywater generation',
+      'Minimum vertical clearance from seasonal high water table: 1.2 m',
+      'Silt/grease trap retention time: minimum 2 hours',
+      'O&M desludging interval: every 6–9 months by GP sanitation worker'
+    ]
+  },
+  {
+    id: 'drive-trn-02',
+    type: 'internal',
+    category: 'Training Modules',
+    state: 'National',
+    title: 'Training Manual: O&M of Solar-Based Piped Water Supply Schemes under JJM',
+    code: 'SPM-NIWAS/TRN/2025/11',
+    year: 2025,
+    authors: ['Capacity Building Wing, SPM-NIWAS & NJJM'],
+    venue: 'SPM-NIWAS National Training Compendium',
+    driveFolder: 'SPM-NIWAS_Knowledge_Repository/Training_Manuals',
+    driveUrl: 'https://drive.google.com/drive/folders/spm-niwas-training',
+    fileSize: '8.7 MB (PDF)',
+    lastSynced: 'Synced via Service Account',
+    abstract:
+      'Field-ready master trainer handbook for VWSC members, Jal Sahiyas, and block engineers managing solar-powered single-village water supply schemes. Includes troubleshooting checklists for submersible BLDC pumps, MPPT controllers, and chlorination dosing units.',
+    keyParameters: [
+      'PV array tilt optimization & fortnightly dust cleaning SOP',
+      'Residual chlorine target at tail-end tap: 0.2 to 0.5 mg/L',
+      'Preventive maintenance logbook templates for VWSCs',
+      'Tariff calculation worksheet for lifecycle replacement fund'
+    ]
+  },
+  {
+    id: 'drive-cs-03',
+    type: 'internal',
+    category: 'State Case Studies',
+    state: 'Odisha',
+    title: 'Compendium of Faecal Sludge & Septage Management (FSSM) Models in Peri-Urban India',
+    code: 'SPM-NIWAS/CS/2024/09',
+    year: 2024,
+    authors: ['Urban-Rural Convergence Cell, SPM-NIWAS'],
+    venue: 'SPM-NIWAS Best Practice Series',
+    driveFolder: 'SPM-NIWAS_Knowledge_Repository/State_Case_Studies',
+    driveUrl: 'https://drive.google.com/drive/folders/spm-niwas-casestudies',
+    fileSize: '11.4 MB (PDF)',
+    lastSynced: 'Synced via Service Account',
+    abstract:
+      'Comparative field evaluation of 14 functional Faecal Sludge Treatment Plants (FSTPs) across Odisha, Tamil Nadu, and West Bengal. Analyzes cluster-based rural-urban co-treatment models, SHG-led operations, co-composting revenue streams, and pathogen inactivation compliance.',
+    keyParameters: [
+      'Cluster catchment radius: 15–20 km around municipal FSTPs',
+      'Helminth egg standard: < 1 egg/g total solids for biosolids reuse',
+      'SHG operational cost recovery: 68%–85% via desludging fees + compost',
+      'Scheduled desludging cycle: 3 years for twin-pit/septic tanks'
+    ]
+  },
+  {
+    id: 'drive-adv-04',
+    type: 'internal',
+    category: 'Policy Advisories',
+    state: 'West Bengal',
+    title: 'Arsenic & Fluoride Mitigation Technologies: Field Evaluation & Sustainability Report',
+    code: 'SPM-NIWAS/ADV/2026/01',
+    year: 2026,
+    authors: ['Water Quality & Surveillance Lab, SPM-NIWAS'],
+    venue: 'SPM-NIWAS Policy Advisory Note',
+    driveFolder: 'SPM-NIWAS_Knowledge_Repository/Policy_Advisories',
+    driveUrl: 'https://drive.google.com/drive/folders/spm-niwas-advisories',
+    fileSize: '6.1 MB (PDF)',
+    lastSynced: 'Synced via Service Account',
+    abstract:
+      'Multi-state technical audit of community-scale arsenic and fluoride removal plants in the Gangetic delta and arid hard-rock districts. Evaluates activated alumina, hybrid ion-exchange, and surface-water conjunctive supply transitions with sludge disposal safeguards.',
+    keyParameters: [
+      'BIS IS 10500 permissible limit: Arsenic ≤ 0.01 mg/L; Fluoride ≤ 1.0 mg/L',
+      'Backwash sludge stabilization in concrete-lined containment chambers',
+      'Media regeneration frequency & IoT flow-meter telemetry integration',
+      'Recommendation: Prioritize multi-village surface water grids where feasible'
+    ]
+  },
+  {
+    id: 'drive-sop-05',
+    type: 'internal',
+    category: 'SOPs & Guidelines',
+    state: 'Rajasthan',
+    title: 'Water Quality Surveillance & Field Test Kit (FTK) Protocol for Gram Panchayats',
+    code: 'SPM-NIWAS/SOP/2025/08',
+    year: 2025,
+    authors: ['WQMIS Integration Team, SPM-NIWAS'],
+    venue: 'SPM-NIWAS Surveillance Manual',
+    driveFolder: 'SPM-NIWAS_Knowledge_Repository/SOPs',
+    driveUrl: 'https://drive.google.com/drive/folders/spm-niwas-sops',
+    fileSize: '3.9 MB (PDF)',
+    lastSynced: 'Synced via Service Account',
+    abstract:
+      'Standardized workflow for 5-woman FTK testing teams at the Gram Panchayat level, covering pre- and post-monsoon source testing, H2S vial bacteriological screening, WQMIS mobile reporting, and sanitary inspection triggers for NABL district lab confirmation.',
+    keyParameters: [
+      '100% public sources tested twice yearly (chemical) & once (bacteriological)',
+      '12 core parameters: pH, Turbidity, Chloride, Total Hardness, Iron, Nitrate, Arsenic, Fluoride, Residual Chlorine, Alkalinity, TDS, Coliform',
+      'Mandatory NABL lab re-testing within 48 hours of FTK exceedance',
+      'Public display of source water quality status on Panchayat Bhawan wall'
+    ]
+  },
+  {
+    id: 'drive-cs-06',
+    type: 'internal',
+    category: 'State Case Studies',
+    state: 'Tamil Nadu',
+    title: 'IoT-Enabled Real-Time Water Supply Monitoring & Non-Revenue Water Reduction',
+    code: 'SPM-NIWAS/CS/2025/14',
+    year: 2025,
+    authors: ['Digital WASH Innovation Cell, SPM-NIWAS'],
+    venue: 'SPM-NIWAS Technical Case Digest',
+    driveFolder: 'SPM-NIWAS_Knowledge_Repository/State_Case_Studies',
+    driveUrl: 'https://drive.google.com/drive/folders/spm-niwas-casestudies',
+    fileSize: '5.5 MB (PDF)',
+    lastSynced: 'Synced via Service Account',
+    abstract:
+      'Assessment of SCADA and low-cost LoRaWAN ultrasonic flow meters deployed across rural multi-village schemes in Tamil Nadu. Demonstrates how automated pressure and residual chlorine telemetry reduced tail-end inequities and pump energy costs by 22%.',
+    keyParameters: [
+      'Sensor suite: Electromagnetic bulk flow meter + pressure transducer + ORP/chlorine sensor',
+      'Data transmission interval: 15-minute packets to State JJM Dashboard',
+      'NRW reduction achieved: from 34% down to 16% within 14 months',
+      'Capex recovery period through energy & leak savings: 2.4 years'
+    ]
+  }
+];
+
+const QUICK_TOPICS = [
+  'Faecal Sludge Management India',
+  'Arsenic Groundwater Remediation',
+  'Jal Jeevan Mission Rural Water',
+  'Rural Greywater Treatment',
+  'Water Quality Surveillance India'
+];
+
+const ROTATING_SEARCH_HINTS = [
+  'Paper: "Faecal Sludge Management India"',
+  'Researcher: "Dr. Ashok Gadgil" or ORCID',
+  'Paper: "Arsenic Groundwater Remediation"',
+  'Person: "Prof. Ligy Philip" (IIT Madras)',
+  'SOP: "Rural Greywater Management"',
+  'Researcher: "Dr. Abhijit Mukherjee"',
+  'DOI: "10.1016/j.watres.2024.121045"'
+];
+
+const PRESET_RESEARCHERS = [
+  {
+    name: 'Dr. Ashok Gadgil',
+    role: 'Safe Drinking Water & Arsenic Remediation',
+    orcid: '0000-0002-7523-3250',
+    searchQuery: 'Ashok Gadgil'
+  },
+  {
+    name: 'Prof. Ligy Philip',
+    role: 'IIT Madras — Wastewater & Rural Sanitation',
+    orcid: '0000-0002-4069-227X',
+    searchQuery: 'Ligy Philip'
+  },
+  {
+    name: 'Dr. Abhijit Mukherjee',
+    role: 'IIT Kharagpur — Groundwater & Arsenic Hydrology',
+    orcid: '0000-0002-0150-5162',
+    searchQuery: 'Abhijit Mukherjee'
+  },
+  {
+    name: 'Prof. Soumya Kanti Maiti',
+    role: 'Environmental & Water Quality Engineering',
+    orcid: '',
+    searchQuery: 'Soumya Kanti Maiti'
+  }
+];
+
+const REPOSITORY_OPTIONS = [
+  { id: 'openalex', label: 'OpenAlex' },
+  { id: 'crossref', label: 'Crossref' },
+  { id: 'semanticscholar', label: 'Semantic Scholar' },
+  { id: 'orcid', label: 'ORCID Researchers' }
+];
+
+// ============================================================================
+// MAIN APPLICATION COMPONENT
+// ============================================================================
+
+export default function App() {
+  // Navigation & Responsive Sidebar State
+  const [activeTab, setActiveTab] = useState('home'); // 'home' | 'results' | 'drive' | 'brief' | 'faculty'
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Toast Notification State
+  const [toast, setToast] = useState(null);
+  const showToast = (message, type = 'info') => {
+    setToast({ message, type });
+    setTimeout(() => {
+      setToast((prev) => (prev?.message === message ? null : prev));
+    }, 3200);
+  };
+
+  // Design-Preview Floating Role Switcher State (For UI Testing Only)
+  const [showDesignRoleBar, setShowDesignRoleBar] = useState(true);
+
+  // Authentication & Role State
+  const [authUser, setAuthUser] = useState({
+    loggedIn: true,
+    name: 'Dr. R. K. Sharma',
+    email: 'rk.sharma.spmniwas@gmail.com',
+    avatarUrl:
+      'https://ui-avatars.com/api/?name=Dr.+R.+K.+Sharma&background=0F3D5E&color=ffffff&bold=true&size=128',
+    role: 'In-House Staff (SPM-NIWAS)'
+  });
+
+  // Settings / Login & API Configuration Modal State
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showRegisterModal, setShowRegisterModal] = useState(false);
+  const [showRegisterSuccessModal, setShowRegisterSuccessModal] = useState(false);
+  const [submittedRegDetails, setSubmittedRegDetails] = useState(null);
+  const [regGovtType, setRegGovtType] = useState('Central Govt');
+  const [regStateUt, setRegStateUt] = useState('');
+  const [regName, setRegName] = useState('');
+  const [regDesignation, setRegDesignation] = useState('');
+  const [regOrganisation, setRegOrganisation] = useState('');
+  const [regMobile, setRegMobile] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regError, setRegError] = useState('');
+
+  const INDIAN_STATES_AND_UTS = [
+    'Andaman and Nicobar Islands',
+    'Andhra Pradesh',
+    'Arunachal Pradesh',
+    'Assam',
+    'Bihar',
+    'Chandigarh',
+    'Chhattisgarh',
+    'Dadra and Nagar Haveli and Daman and Diu',
+    'Delhi',
+    'Goa',
+    'Gujarat',
+    'Haryana',
+    'Himachal Pradesh',
+    'Jammu and Kashmir',
+    'Jharkhand',
+    'Karnataka',
+    'Kerala',
+    'Ladakh',
+    'Lakshadweep',
+    'Madhya Pradesh',
+    'Maharashtra',
+    'Manipur',
+    'Meghalaya',
+    'Mizoram',
+    'Nagaland',
+    'Odisha',
+    'Puducherry',
+    'Punjab',
+    'Rajasthan',
+    'Sikkim',
+    'Tamil Nadu',
+    'Telangana',
+    'Tripura',
+    'Uttar Pradesh',
+    'Uttarakhand',
+    'West Bengal'
+  ];
+
+  const capitalizeNameWords = (text) =>
+    text.replace(/(^\s*|\s+)([a-z])/g, (_, space, char) => `${space}${char.toUpperCase()}`);
+
+  const formatIndianMobile = (raw) => {
+    const digitsOnly = raw.replace(/\D/g, '').slice(0, 10);
+    if (digitsOnly.length <= 5) return digitsOnly;
+    return `${digitsOnly.slice(0, 5)} ${digitsOnly.slice(5)}`;
+  };
+
+  const isValidIndianMobile = (formatted) => {
+    const digits = formatted.replace(/\s+/g, '');
+    return /^[6-9]\d{9}$/.test(digits);
+  };
+
+  const isValidGoogleEmail = (email) => {
+    const trimmed = email.trim().toLowerCase();
+    const match = trimmed.match(/^[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})$/);
+    if (!match) return false;
+    const domain = match[1];
+    if (domain === 'gmail.com' || domain === 'googlemail.com') return true;
+    const nonGoogleConsumerDomains = [
+      'yahoo.com',
+      'yahoo.co.in',
+      'yahoo.in',
+      'ymail.com',
+      'rocketmail.com',
+      'outlook.com',
+      'hotmail.com',
+      'live.com',
+      'msn.com',
+      'rediffmail.com',
+      'icloud.com',
+      'me.com',
+      'mac.com',
+      'protonmail.com',
+      'proton.me',
+      'zoho.com',
+      'aol.com'
+    ];
+    return !nonGoogleConsumerDomains.includes(domain);
+  };
+
+  const handleRegisterSubmit = (e) => {
+    e.preventDefault();
+    setRegError('');
+
+    if (regGovtType === 'State and UT' && !regStateUt) {
+      setRegError('Please select a State or Union Territory.');
+      return;
+    }
+
+    const cleanName = capitalizeNameWords(regName.trim());
+    if (!cleanName) {
+      setRegError('Please enter your full name.');
+      return;
+    }
+
+    const cleanDesignation = capitalizeNameWords(regDesignation.trim());
+    if (!cleanDesignation) {
+      setRegError('Please enter your designation.');
+      return;
+    }
+
+    const cleanOrganisation = capitalizeNameWords(regOrganisation.trim());
+    if (!cleanOrganisation) {
+      setRegError('Please enter your organisation or department.');
+      return;
+    }
+
+    if (!isValidIndianMobile(regMobile)) {
+      setRegError('Mobile number must be 10 digits starting with 6, 7, 8, or 9.');
+      return;
+    }
+
+    const cleanEmail = regEmail.trim().toLowerCase();
+    if (!isValidGoogleEmail(cleanEmail)) {
+      setRegError('Please enter a valid Google email (@gmail.com, @googlemail.com, or Google Workspace domain).');
+      return;
+    }
+
+    setSubmittedRegDetails({
+      name: cleanName,
+      mobile: regMobile,
+      email: cleanEmail
+    });
+    setShowRegisterModal(false);
+    setShowRegisterSuccessModal(true);
+    setRegError('');
+    showToast('Registration submitted successfully!', 'success');
+  };
+
+  // Citation Dialog State
+  const [citePaper, setCitePaper] = useState(null);
+  const [citationStyle, setCitationStyle] = useState('APA');
+  const [previousResultsSnapshot, setPreviousResultsSnapshot] = useState(null);
+  const [returnTabFromFaculty, setReturnTabFromFaculty] = useState(null);
+
+  // Custom Reading Lists & Create Dialog State
+  const MAX_CUSTOM_LISTS = 10;
+  const [customReadingLists, setCustomReadingLists] = useState([]);
+  const [activeReadingListsTab, setActiveReadingListsTab] = useState('default'); // 'default' | 'mylists'
+  const [openAddToListItemId, setOpenAddToListItemId] = useState(null);
+  const [showCreateListModal, setShowCreateListModal] = useState(false);
+  const [expandedCustomListId, setExpandedCustomListId] = useState(null);
+  // Close "Add to My Lists" dropdown on outside click or Escape key
+  useEffect(() => {
+    if (!openAddToListItemId) return;
+    const handleOutsideClick = (event) => {
+      if (!event.target.closest('[data-add-to-list-menu]')) {
+        setOpenAddToListItemId(null);
+      }
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setOpenAddToListItemId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('touchstart', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openAddToListItemId]);
+
+  // Close connected gear-icon profile popover on outside click or Escape key
+  useEffect(() => {
+    if (!showSettingsModal || !authUser.loggedIn) return;
+    const handleOutsideClick = (event) => {
+      if (!event.target.closest('[data-gear-account-menu]')) {
+        setShowSettingsModal(false);
+      }
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setShowSettingsModal(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('touchstart', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showSettingsModal, authUser.loggedIn]);
+  const [newListName, setNewListName] = useState('');
+  const [newListDescription, setNewListDescription] = useState('');
+
+  const countWords = (text) =>
+    text.trim() ? text.trim().split(/\s+/).length : 0;
+
+  const limitToMaxWords = (text, maxWords) => {
+    const words = text.trim() ? text.trim().split(/\s+/) : [];
+    if (words.length <= maxWords) return text;
+    return words.slice(0, maxWords).join(' ');
+  };
+
+  const capitalizeFirstLetter = (text) => {
+    if (!text) return text;
+    return text.replace(/^(\s*)([a-z])/, (_, space, char) => `${space}${char.toUpperCase()}`);
+  };
+
+  const capitalizeSentences = (text) => {
+    if (!text) return text;
+    return text.replace(/(^\s*|[.!?]\s+)([a-z])/g, (_, prefix, char) => `${prefix}${char.toUpperCase()}`);
+  };
+
+  const handleCreateReadingList = (e) => {
+    e.preventDefault();
+    if (customReadingLists.length >= MAX_CUSTOM_LISTS) {
+      showToast(`Maximum of ${MAX_CUSTOM_LISTS} reading lists allowed in My Lists.`, 'error');
+      return;
+    }
+    const cleanName = capitalizeFirstLetter(newListName.trim());
+    if (!cleanName) return;
+    const newList = {
+      id: `reading-list-${Date.now()}`,
+      name: cleanName,
+      description: capitalizeSentences(newListDescription.trim()),
+      items: []
+    };
+    setCustomReadingLists((prev) => [...prev, newList]);
+    setNewListName('');
+    setNewListDescription('');
+    setShowCreateListModal(false);
+    setActiveReadingListsTab('mylists');
+    showToast(`Created reading list "${cleanName}"`, 'success');
+  };
+
+  const toggleItemInCustomList = (listId, item) => {
+    setCustomReadingLists((prev) =>
+      prev.map((list) => {
+        if (list.id !== listId) return list;
+        const exists = list.items.some((i) => i.id === item.id);
+        const updatedItems = exists
+          ? list.items.filter((i) => i.id !== item.id)
+          : [...list.items, item];
+        showToast(
+          exists
+            ? `Removed from "${list.name}"`
+            : `Added to "${list.name}"`,
+          exists ? 'info' : 'success'
+        );
+        return { ...list, items: updatedItems };
+      })
+    );
+  };
+
+  const [loginNameInput, setLoginNameInput] = useState('Dr. R. K. Sharma');
+  const [loginEmailInput, setLoginEmailInput] = useState('rk.sharma.spmniwas@gmail.com');
+  const [loginRoleInput, setLoginRoleInput] = useState('In-House Staff (SPM-NIWAS)');
+
+  const handleDesignRoleSwitch = (newRole) => {
+    if (newRole === 'Logged Out User') {
+      setAuthUser((prev) => ({
+        ...prev,
+        loggedIn: false,
+        role: 'Logged Out User'
+      }));
+      showToast('Switched preview view to Logged Out User', 'info');
+      return;
+    }
+
+    setAuthUser((prev) => ({
+      ...prev,
+      loggedIn: true,
+      name: prev.name || 'Dr. R. K. Sharma',
+      email: prev.email || 'rk.sharma.spmniwas@gmail.com',
+      avatarUrl:
+        prev.avatarUrl ||
+        'https://ui-avatars.com/api/?name=Dr.+R.+K.+Sharma&background=0F3D5E&color=ffffff&bold=true&size=128',
+      role: newRole
+    }));
+    showToast(`Switched preview view to ${newRole}`, 'info');
+  };
+
+  const canManageDriveDocs =
+    authUser.loggedIn &&
+    (authUser.role === 'Logged In User' ||
+      authUser.role === 'In-House Staff (SPM-NIWAS)' ||
+      authUser.role === 'Admin' ||
+      authUser.role === 'Portal Admin');
+
+  // Unified Search & Federated Literature State
+  const [unifiedQuery, setUnifiedQuery] = useState('');
+  const [searchHintIndex, setSearchHintIndex] = useState(0);
+
+  // Rotate search input placeholder hints every 3 seconds
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setSearchHintIndex((prev) => (prev + 1) % ROTATING_SEARCH_HINTS.length);
+    }, 3000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const [selectedRepos, setSelectedRepos] = useState({
+    openalex: true,
+    crossref: true,
+    semanticscholar: true,
+    orcid: true
+  });
+  const toggleRepoSelection = (repoId) => {
+    setSelectedRepos((prev) => ({ ...prev, [repoId]: !prev[repoId] }));
+  };
+
+  const [papers, setPapers] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [isUnifiedSearching, setIsUnifiedSearching] = useState(false);
+  const [resultsTab, setResultsTab] = useState('ALL');
+  const [yearFilter, setYearFilter] = useState('ALL');
+  const [yearRange, setYearRange] = useState(null);
+  const [oaOnly, setOaOnly] = useState(false);
+  const [sourceFilter, setSourceFilter] = useState('ALL');
+  const [sortBy, setSortBy] = useState('RELEVANCE');
+  const [expandedAbstracts, setExpandedAbstracts] = useState({});
+
+  // Internal Drive Repository State
+  const [driveDocs, setDriveDocs] = useState(INITIAL_DRIVE_DOCS);
+  const [driveSearch, setDriveSearch] = useState('');
+  const [driveCategory, setDriveCategory] = useState('ALL');
+  const [driveStateFilter, setDriveStateFilter] = useState('ALL');
+  const [previewDriveDoc, setPreviewDriveDoc] = useState(null);
+  const [showAddDriveModal, setShowAddDriveModal] = useState(false);
+  const [newDriveTitle, setNewDriveTitle] = useState('');
+  const [newDriveCategory, setNewDriveCategory] = useState('SOPs & Guidelines');
+  const [newDriveState, setNewDriveState] = useState('National');
+  const [newDriveAbstract, setNewDriveAbstract] = useState('');
+
+  // Reading List / Brief Cart State
+  const [briefCart, setBriefCart] = useState([INITIAL_DRIVE_DOCS[0], INITIAL_DRIVE_DOCS[2]]);
+  const [isGeneratingBrief, setIsGeneratingBrief] = useState(false);
+  const [generatedBrief, setGeneratedBrief] = useState(null);
+
+  const isInBriefCart = (id) => authUser.loggedIn && briefCart.some((item) => item.id === id);
+
+  const toggleBriefItem = (item) => {
+    if (!authUser.loggedIn) {
+      showToast('Please log in to save items to your Reading List.', 'info');
+      setShowSettingsModal(true);
+      return;
+    }
+    setBriefCart((prev) => {
+      const exists = prev.some((i) => i.id === item.id);
+      if (exists) {
+        showToast('Removed from Default Reading List', 'info');
+        return prev.filter((i) => i.id !== item.id);
+      }
+      showToast('Saved to Default Reading List', 'success');
+      return [...prev, item];
+    });
+  };
+
+  // Researcher & ORCID Lookup State
+  const [unifiedOrcidMatches, setUnifiedOrcidMatches] = useState([]);
+  const [researcherQuery, setResearcherQuery] = useState('Ashok Gadgil');
+  const [orcidInput, setOrcidInput] = useState('0000-0002-7523-3250');
+  const [researcherLoading, setResearcherLoading] = useState(false);
+  const [researcherError, setResearcherError] = useState(null);
+  const [researcherProfile, setResearcherProfile] = useState(null);
+  const [researcherWorks, setResearcherWorks] = useState([]);
+
+  // Pagination States (Auto-pagination after 25 items)
+  const [papersPage, setPapersPage] = useState(1);
+  const [resultsDrivePage, setResultsDrivePage] = useState(1);
+  const [resultsOrcidPage, setResultsOrcidPage] = useState(1);
+  const [driveRepoPage, setDriveRepoPage] = useState(1);
+  const [readingListPage, setReadingListPage] = useState(1);
+  const [facultyWorksPage, setFacultyWorksPage] = useState(1);
+
+  const renderPagination = (totalItems, currentPage, setPage) => {
+    if (totalItems <= ITEMS_PER_PAGE) return null;
+    const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
+    const startIdx = (currentPage - 1) * ITEMS_PER_PAGE + 1;
+    const endIdx = Math.min(currentPage * ITEMS_PER_PAGE, totalItems);
+    return (
+      <div className="mt-4 pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+        <span>
+          Showing <strong>{startIdx}–{endIdx}</strong> of <strong>{totalItems}</strong> items
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={currentPage <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold cursor-pointer"
+          >
+            Previous
+          </button>
+          <span className="font-semibold text-slate-700">
+            Page {currentPage} of {totalPages}
+          </span>
+          <button
+            type="button"
+            disabled={currentPage >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold cursor-pointer"
+          >
+            Next
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  // Federated Search Execution across OpenAlex, Crossref, Semantic Scholar & ORCID
+  const executeUnifiedSearch = async (overrideQuery, navigateToResults = true) => {
+    const q = (overrideQuery ?? unifiedQuery).trim();
+    if (!q) {
+      showToast('Please enter a search keyword, DOI, or author name.', 'error');
+      return;
+    }
+
+    setPreviousResultsSnapshot(null);
+    setIsUnifiedSearching(true);
+    setIsSearching(true);
+    setPapersPage(1);
+    setResultsDrivePage(1);
+    setResultsOrcidPage(1);
+    setDriveSearch(q);
+
+    if (navigateToResults) {
+      setActiveTab('results');
+    }
+
+    const mergedMap = new Map();
+    const addOrMergeRecord = (rec) => {
+      const key = rec.doi ? `doi:${rec.doi}` : rec.id;
+      if (mergedMap.has(key)) {
+        const existing = mergedMap.get(key);
+        const sources = Array.from(new Set([...existing.sources, ...rec.sources]));
+        mergedMap.set(key, {
+          ...existing,
+          sources,
+          citations: Math.max(existing.citations || 0, rec.citations || 0),
+          isOa: existing.isOa || rec.isOa,
+          pdfUrl: existing.pdfUrl || rec.pdfUrl,
+          openAlexId: existing.openAlexId || rec.openAlexId,
+          abstract:
+            existing.abstract && existing.abstract.length > (rec.abstract?.length || 0)
+              ? existing.abstract
+              : rec.abstract || existing.abstract
+        });
+      } else {
+        mergedMap.set(key, rec);
+      }
+    };
+
+    const tasks = [];
+
+    if (selectedRepos.openalex) {
+      tasks.push(
+        (async () => {
+          for (let page = 1; page <= 4; page += 1) {
+            try {
+              const res = await fetch(
+                `https://api.openalex.org/works?search=${encodeURIComponent(
+                  q
+                )}&page=${page}&per-page=75&mailto=gyankosh@spmniwas.gov.in`
+              );
+              if (!res.ok) break;
+              const data = await res.json();
+              const batch = data.results || [];
+              batch.forEach((w) => {
+                const doi = normalizeDoi(w.doi);
+                const oaPdf =
+                  w.open_access?.oa_url ||
+                  w.primary_location?.pdf_url ||
+                  w.primary_location?.landing_page_url ||
+                  (doi ? `https://doi.org/${doi}` : null);
+                addOrMergeRecord({
+                  id: w.id || `oa-${Math.random()}`,
+                  openAlexId: w.id ? w.id.split('/').pop() : null,
+                  title: w.title || 'Untitled Research Work',
+                  authors: (w.authorships || [])
+                    .slice(0, 6)
+                    .map((a) => a.author?.display_name)
+                    .filter(Boolean),
+                  venue:
+                    w.primary_location?.source?.display_name || 'OpenAlex Scholarly Index',
+                  year: w.publication_year || null,
+                  citations: w.cited_by_count || 0,
+                  doi,
+                  isOa: Boolean(w.open_access?.is_oa),
+                  pdfUrl: oaPdf,
+                  sources: ['OpenAlex'],
+                  abstract:
+                    reconstructOpenAlexAbstract(w.abstract_inverted_index) ||
+                    'Abstract indexed via OpenAlex scholarly metadata graph.'
+                });
+              });
+              if (batch.length < 75) break;
+            } catch {
+              break;
+            }
+          }
+        })()
+      );
+    }
+
+    if (selectedRepos.crossref) {
+      tasks.push(
+        (async () => {
+          for (let batchIdx = 0; batchIdx < 4; batchIdx += 1) {
+            const offset = batchIdx * 75;
+            try {
+              const res = await fetch(
+                `https://api.crossref.org/works?query=${encodeURIComponent(
+                  q
+                )}&rows=75&offset=${offset}&mailto=gyankosh@spmniwas.gov.in`
+              );
+              if (!res.ok) break;
+              const data = await res.json();
+              const batch = data.message?.items || [];
+              batch.forEach((item) => {
+                const doi = normalizeDoi(item.DOI);
+                const year =
+                  item.published?.['date-parts']?.[0]?.[0] ||
+                  item.created?.['date-parts']?.[0]?.[0] ||
+                  null;
+                const authors = (item.author || [])
+                  .slice(0, 6)
+                  .map((a) => [a.given, a.family].filter(Boolean).join(' '))
+                  .filter(Boolean);
+                const cleanAbstract = (item.abstract || '')
+                  .replace(/<[^>]+>/g, ' ')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                addOrMergeRecord({
+                  id: doi ? `cr-${doi}` : `cr-${Math.random()}`,
+                  title: Array.isArray(item.title) ? item.title[0] : item.title || 'Untitled',
+                  authors: authors.length ? authors : ['Crossref Contributor'],
+                  venue:
+                    (Array.isArray(item['container-title'])
+                      ? item['container-title'][0]
+                      : item['container-title']) || 'Crossref Registry',
+                  year,
+                  citations: item['is-referenced-by-count'] || 0,
+                  doi,
+                  isOa: Boolean(item.link?.some((l) => l['content-type'] === 'application/pdf')),
+                  pdfUrl:
+                    item.link?.find((l) => l['content-type'] === 'application/pdf')?.URL ||
+                    (doi ? `https://doi.org/${doi}` : item.URL || null),
+                  sources: ['Crossref'],
+                  abstract:
+                    cleanAbstract ||
+                    'Bibliographic record retrieved from Crossref DOI registry.'
+                });
+              });
+              if (batch.length < 75) break;
+            } catch {
+              break;
+            }
+          }
+        })()
+      );
+    }
+
+    if (selectedRepos.semanticscholar) {
+      tasks.push(
+        (async () => {
+          for (let batchIdx = 0; batchIdx < 4; batchIdx += 1) {
+            const offset = batchIdx * 75;
+            try {
+              const res = await fetch(
+                `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(
+                  q
+                )}&limit=75&offset=${offset}&fields=title,authors,year,venue,citationCount,isOpenAccess,openAccessPdf,externalIds,abstract`
+              );
+              if (!res.ok) break;
+              const data = await res.json();
+              const batch = data.data || [];
+              batch.forEach((p) => {
+                const doi = normalizeDoi(p.externalIds?.DOI);
+                addOrMergeRecord({
+                  id: p.paperId ? `s2-${p.paperId}` : `s2-${Math.random()}`,
+                  title: p.title || 'Untitled Paper',
+                  authors: (p.authors || []).slice(0, 6).map((a) => a.name).filter(Boolean),
+                  venue: p.venue || 'Semantic Scholar Index',
+                  year: p.year || null,
+                  citations: p.citationCount || 0,
+                  doi,
+                  isOa: Boolean(p.isOpenAccess),
+                  pdfUrl:
+                    p.openAccessPdf?.url || (doi ? `https://doi.org/${doi}` : null),
+                  sources: ['Semantic Scholar'],
+                  abstract:
+                    p.abstract || 'Record indexed via Semantic Scholar literature graph.'
+                });
+              });
+              if (batch.length < 75) break;
+            } catch {
+              break;
+            }
+          }
+        })()
+      );
+    }
+
+    if (selectedRepos.crossref) {
+      tasks.push(
+        Promise.all([0, 75].map((offset) =>
+          fetch(
+            `https://api.crossref.org/works?query=${encodeURIComponent(
+              q
+            )}&rows=75&offset=${offset}&mailto=gyankosh@spmniwas.gov.in`
+          )
+            .then((r) => (r.ok ? r.json() : { message: { items: [] } }))
+            .catch(() => ({ message: { items: [] } }))
+        )).then((batches) => {
+          batches.forEach((data) => {
+            (data.message?.items || []).forEach((item) => {
+              const doi = normalizeDoi(item.DOI);
+              const year =
+                item.published?.['date-parts']?.[0]?.[0] ||
+                item.created?.['date-parts']?.[0]?.[0] ||
+                null;
+              const authors = (item.author || [])
+                .slice(0, 6)
+                .map((a) => [a.given, a.family].filter(Boolean).join(' '))
+                .filter(Boolean);
+              const cleanAbstract = (item.abstract || '')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              addOrMergeRecord({
+                id: doi ? `cr-${doi}` : `cr-${Math.random()}`,
+                title: Array.isArray(item.title) ? item.title[0] : item.title || 'Untitled',
+                authors: authors.length ? authors : ['Crossref Contributor'],
+                venue:
+                  (Array.isArray(item['container-title'])
+                    ? item['container-title'][0]
+                    : item['container-title']) || 'Crossref Registry',
+                year,
+                citations: item['is-referenced-by-count'] || 0,
+                doi,
+                isOa: Boolean(item.link?.some((l) => l['content-type'] === 'application/pdf')),
+                pdfUrl:
+                  item.link?.find((l) => l['content-type'] === 'application/pdf')?.URL ||
+                  (doi ? `https://doi.org/${doi}` : item.URL || null),
+                sources: ['Crossref'],
+                abstract:
+                  cleanAbstract ||
+                  'Bibliographic record retrieved from Crossref DOI registry.'
+              });
+            });
+          });
+        })
+      );
+    }
+
+    if (selectedRepos.semanticscholar) {
+      tasks.push(
+        Promise.all([0, 75].map((offset) =>
+          fetch(
+            `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(
+              q
+            )}&limit=75&offset=${offset}&fields=title,authors,year,venue,citationCount,isOpenAccess,openAccessPdf,externalIds,abstract`
+          )
+            .then((r) => (r.ok ? r.json() : { data: [] }))
+            .catch(() => ({ data: [] }))
+        )).then((batches) => {
+          batches.forEach((data) => {
+            (data.data || []).forEach((p) => {
+              const doi = normalizeDoi(p.externalIds?.DOI);
+              addOrMergeRecord({
+                id: p.paperId ? `s2-${p.paperId}` : `s2-${Math.random()}`,
+                title: p.title || 'Untitled Paper',
+                authors: (p.authors || []).slice(0, 6).map((a) => a.name).filter(Boolean),
+                venue: p.venue || 'Semantic Scholar Index',
+                year: p.year || null,
+                citations: p.citationCount || 0,
+                doi,
+                isOa: Boolean(p.isOpenAccess),
+                pdfUrl:
+                  p.openAccessPdf?.url || (doi ? `https://doi.org/${doi}` : null),
+                sources: ['Semantic Scholar'],
+                abstract:
+                  p.abstract || 'Record indexed via Semantic Scholar literature graph.'
+              });
+            });
+          });
+        })
+      );
+    }
+
+    if (selectedRepos.orcid) {
+      tasks.push(
+        fetch(
+          `https://api.openalex.org/authors?search=${encodeURIComponent(q)}&per-page=60&mailto=gyankosh@spmniwas.gov.in`
+        )
+          .then((r) => (r.ok ? r.json() : { results: [] }))
+          .then((data) => {
+            const matches = (data.results || []).map((a) => ({
+              id: a.id,
+              name: a.display_name,
+              orcid: a.orcid ? a.orcid.replace('https://orcid.org/', '') : '',
+              affiliation:
+                a.last_known_institutions?.[0]?.display_name ||
+                'Affiliated Research Institution',
+              worksCount: a.works_count || 0,
+              hIndex: a.summary_stats?.h_index || 0
+            }));
+            setUnifiedOrcidMatches(matches);
+          })
+          .catch(() => setUnifiedOrcidMatches([]))
+      );
+    } else {
+      setUnifiedOrcidMatches([]);
+    }
+
+    await Promise.allSettled(tasks);
+    setPapers(Array.from(mergedMap.values()));
+    setIsUnifiedSearching(false);
+    setIsSearching(false);
+  };
+
+  // Clickable "Cited by N" citation graph lookup
+  const executeCitedBySearch = async (paper) => {
+    if (!paper?.citations) return;
+    setPreviousResultsSnapshot({
+      query: unifiedQuery,
+      papers,
+      orcidMatches: unifiedOrcidMatches,
+      resultsTab,
+      yearFilter,
+      oaOnly,
+      sourceFilter,
+      sortBy
+    });
+
+    setIsSearching(true);
+    setPapersPage(1);
+    setResultsTab('PAPERS');
+    setUnifiedQuery(`Citations of: ${paper.title}`);
+    setActiveTab('results');
+
+    try {
+      let workId = paper.openAlexId;
+      if (!workId && paper.doi) {
+        const lookupRes = await fetch(
+          `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(paper.doi)}`
+        );
+        if (lookupRes.ok) {
+          const lookupData = await lookupRes.json();
+          workId = lookupData.id?.split('/').pop();
+        }
+      }
+
+      if (workId) {
+        const res = await fetch(
+          `https://api.openalex.org/works?filter=cites:${encodeURIComponent(
+            workId
+          )}&per-page=35&sort=cited_by_count:desc`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const citingList = (data.results || []).map((w) => {
+            const doi = normalizeDoi(w.doi);
+            return {
+              id: w.id || `cite-${Math.random()}`,
+              openAlexId: w.id ? w.id.split('/').pop() : null,
+              title: w.title || 'Untitled Citing Study',
+              authors: (w.authorships || [])
+                .slice(0, 6)
+                .map((a) => a.author?.display_name)
+                .filter(Boolean),
+              venue: w.primary_location?.source?.display_name || 'OpenAlex Index',
+              year: w.publication_year || null,
+              citations: w.cited_by_count || 0,
+              doi,
+              isOa: Boolean(w.open_access?.is_oa),
+              pdfUrl:
+                w.open_access?.oa_url ||
+                w.primary_location?.pdf_url ||
+                (doi ? `https://doi.org/${doi}` : null),
+              sources: ['OpenAlex'],
+              abstract:
+                reconstructOpenAlexAbstract(w.abstract_inverted_index) ||
+                'Citing publication indexed in OpenAlex citation graph.'
+            };
+          });
+          setPapers(citingList);
+          setIsSearching(false);
+          return;
+        }
+      }
+      await executeUnifiedSearch(paper.title, true);
+    } catch {
+      setIsSearching(false);
+    }
+  };
+
+  // Researcher Lookup (ORCID + OpenAlex)
+  const lookupResearcher = async (nameQuery, orcidId) => {
+    setResearcherLoading(true);
+    setResearcherError(null);
+    setResearcherWorks([]);
+    setFacultyWorksPage(1);
+
+    const cleanOrcid = (orcidId || '')
+      .trim()
+      .replace(/^https?:\/\/orcid\.org\//i, '');
+    const cleanName = (nameQuery || '').trim();
+
+    try {
+      const mapOpenAlexWork = (w) => {
+        const doi = normalizeDoi(w.doi);
+        return {
+          id: w.id || `work-${Math.random()}`,
+          title: w.title || 'Untitled Work',
+          authors: (w.authorships || [])
+            .slice(0, 6)
+            .map((a) => a.author?.display_name)
+            .filter(Boolean),
+          venue: w.primary_location?.source?.display_name || 'Academic Journal',
+          year: w.publication_year || null,
+          citations: w.cited_by_count || 0,
+          doi,
+          isOa: Boolean(w.open_access?.is_oa),
+          pdfUrl:
+            w.open_access?.oa_url ||
+            w.primary_location?.pdf_url ||
+            (doi ? `https://doi.org/${doi}` : null),
+          sources: ['OpenAlex'],
+          abstract:
+            reconstructOpenAlexAbstract(w.abstract_inverted_index) ||
+            'Indexed publication from author bibliometric record.'
+        };
+      };
+
+      let author = null;
+
+      if (cleanOrcid) {
+        try {
+          const orcidRes = await fetch(
+            `https://api.openalex.org/authors/https://orcid.org/${encodeURIComponent(
+              cleanOrcid
+            )}?mailto=gyankosh@spmniwas.gov.in`
+          );
+          if (orcidRes.ok) {
+            author = await orcidRes.json();
+          }
+        } catch {
+          author = null;
+        }
+      }
+
+      if (!author && cleanName) {
+        const nameRes = await fetch(
+          `https://api.openalex.org/authors?search=${encodeURIComponent(
+            cleanName
+          )}&per-page=1&mailto=gyankosh@spmniwas.gov.in`
+        );
+        if (nameRes.ok) {
+          const nameData = await nameRes.json();
+          author = nameData.results?.[0] || null;
+        }
+      }
+
+      const resolvedName = author?.display_name || cleanName || 'Researcher';
+      const resolvedOrcid = author?.orcid
+        ? author.orcid.replace(/^https?:\/\/orcid\.org\//i, '')
+        : cleanOrcid;
+      const authorIdShort = author?.id
+        ? String(author.id).split('/').filter(Boolean).pop()
+        : '';
+
+      let worksList = [];
+      if (authorIdShort) {
+        const worksRes = await fetch(
+          `https://api.openalex.org/works?filter=authorships.author.id:${encodeURIComponent(
+            authorIdShort
+          )}&sort=publication_year:desc&per-page=50&mailto=gyankosh@spmniwas.gov.in`
+        );
+        if (worksRes.ok) {
+          const worksData = await worksRes.json();
+          worksList = (worksData.results || []).map(mapOpenAlexWork);
+        }
+      }
+
+      if (worksList.length === 0 && resolvedName) {
+        const searchTarget = cleanName || resolvedName;
+        const fallbackRes = await fetch(
+          `https://api.openalex.org/works?search=${encodeURIComponent(
+            searchTarget
+          )}&sort=publication_year:desc&per-page=50&mailto=gyankosh@spmniwas.gov.in`
+        );
+        if (fallbackRes.ok) {
+          const fallbackData = await fallbackRes.json();
+          const targetTokens = searchTarget
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((t) => t.length > 1);
+          const mapped = (fallbackData.results || []).map(mapOpenAlexWork);
+          const matchedByAuthor = mapped.filter((w) => {
+            if (!w.authors || w.authors.length === 0) return false;
+            const authorStr = w.authors.join(' ').toLowerCase();
+            return targetTokens.some((tok) => authorStr.includes(tok));
+          });
+          worksList = matchedByAuthor.length > 0 ? matchedByAuthor : mapped;
+        }
+      }
+
+      if (!author && worksList.length === 0) {
+        setResearcherError('No matching researcher profile found in ORCID / OpenAlex.');
+        setResearcherProfile(null);
+        return;
+      }
+
+      setResearcherProfile({
+        name: resolvedName,
+        orcid: resolvedOrcid,
+        affiliation:
+          author?.last_known_institutions?.[0]?.display_name ||
+          'WASH & Environmental Engineering Research',
+        worksCount: author?.works_count || worksList.length,
+        citedByCount:
+          author?.cited_by_count ||
+          worksList.reduce((sum, w) => sum + (w.citations || 0), 0),
+        hIndex: author?.summary_stats?.h_index || 0,
+        bio: `Indexed scholarly profile with ${
+          author?.works_count || worksList.length
+        } works and ${
+          author?.cited_by_count ||
+          worksList.reduce((sum, w) => sum + (w.citations || 0), 0)
+        } total citations across peer-reviewed repositories.`
+      });
+
+      setResearcherWorks(worksList);
+    } catch {
+      setResearcherError('Could not retrieve researcher profile right now.');
+    } finally {
+      setResearcherLoading(false);
+    }
+  };
+
+  // Policy Brief Synthesis Generator
+  const handleGenerateBrief = () => {
+    if (briefCart.length === 0) return;
+    setIsGeneratingBrief(true);
+    setTimeout(() => {
+      const internalSources = briefCart.filter((i) => i.type === 'internal');
+      const externalSources = briefCart.filter((i) => i.type !== 'internal');
+      setGeneratedBrief({
+        format: 'SPM-NIWAS Technical & Policy Brief',
+        refNo: `SPM-NIWAS/PB/${new Date().getFullYear()}/${Math.floor(100 + Math.random() * 900)}`,
+        date: new Date().toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric'
+        }),
+        audience: 'State PHED Engineers, Rural Development & Mission Directors (JJM / SBM-G)',
+        focusQuestion: `Evidence synthesis across ${briefCart.length} curated WASH guidelines and peer-reviewed studies`,
+        internalSources,
+        externalSources,
+        allSources: briefCart
+      });
+      setIsGeneratingBrief(false);
+      showToast('Structured Policy Brief generated from Reading List', 'success');
+    }, 450);
+  };
+
+  const buildMarkdownExport = () => {
+    if (!generatedBrief) return '';
+    const lines = [
+      `# ${generatedBrief.format}`,
+      `**Reference:** ${generatedBrief.refNo} | **Date:** ${generatedBrief.date}`,
+      `**Prepared For:** ${generatedBrief.audience}`,
+      '',
+      '## 1. Executive Synthesis',
+      `Synthesizes ${generatedBrief.internalSources.length} SPM-NIWAS internal SOPs/reports and ${generatedBrief.externalSources.length} peer-reviewed studies.`,
+      '',
+      '## 2. Consolidated Evidence Base',
+      ...generatedBrief.allSources.map(
+        (s, idx) =>
+          `${idx + 1}. **${s.title}** (${s.year || 'N.D.'}) — *${
+            s.type === 'internal' ? 'SPM-NIWAS Drive' : s.venue
+          }*\n   - ${s.abstract}`
+      )
+    ];
+    return lines.join('\n');
+  };
+
+  // Initial Load Effect
+  useEffect(() => {
+    executeUnifiedSearch('Faecal Sludge Management India', false);
+    lookupResearcher('Ashok Gadgil', '0000-0002-7523-3250');
+  }, []);
+
+  // Reset pagination when filters change
+  useEffect(() => {
+    setPapersPage(1);
+  }, [yearFilter, yearRange, oaOnly, sourceFilter, sortBy, resultsTab]);
+
+  useEffect(() => {
+    setDriveRepoPage(1);
+  }, [driveSearch, driveCategory, driveStateFilter]);
+
+  const availableYears = useMemo(() => {
+    const years = Array.from(
+      new Set(
+        papers
+          .map((p) => Number(p.year))
+          .filter((y) => Number.isInteger(y) && y > 1000 && y <= 2100)
+      )
+    ).sort((a, b) => a - b);
+    return years;
+  }, [papers]);
+
+  const minAvailableYear = availableYears.length > 0 ? availableYears[0] : null;
+  const maxAvailableYear =
+    availableYears.length > 0 ? availableYears[availableYears.length - 1] : null;
+
+  useEffect(() => {
+    setYearFilter('ALL');
+    if (
+      availableYears.length >= 10 &&
+      minAvailableYear !== null &&
+      maxAvailableYear !== null
+    ) {
+      setYearRange({ min: minAvailableYear, max: maxAvailableYear });
+    } else {
+      setYearRange(null);
+    }
+  }, [availableYears, minAvailableYear, maxAvailableYear]);
+
+  // Filtered & Sorted Lists
+  const filteredPapers = useMemo(() => {
+    const useSliderFilter =
+      availableYears.length >= 10 &&
+      yearRange &&
+      minAvailableYear !== null &&
+      maxAvailableYear !== null &&
+      (yearRange.min > minAvailableYear || yearRange.max < maxAvailableYear);
+
+    const scoredWithIndex = papers
+      .map((p, idx) => ({
+        paper: p,
+        originalIndex: idx,
+        relevanceScore:
+          sortBy === 'RELEVANCE' ? computeRelevanceScore(p, unifiedQuery) : 0
+      }))
+      .filter(({ paper: p }) => {
+        const pubYear = Number(p.year);
+        if (useSliderFilter) {
+          if (!Number.isInteger(pubYear)) return false;
+          if (pubYear < yearRange.min || pubYear > yearRange.max) return false;
+        } else if (yearFilter !== 'ALL') {
+          if (!Number.isInteger(pubYear) || pubYear !== Number(yearFilter)) return false;
+        }
+        if (oaOnly && !p.isOa) return false;
+        if (sourceFilter !== 'ALL' && !p.sources.includes(sourceFilter)) return false;
+        return true;
+      });
+
+    scoredWithIndex.sort((a, b) => {
+      if (sortBy === 'CITATIONS') {
+        return (b.paper.citations || 0) - (a.paper.citations || 0);
+      }
+      if (sortBy === 'YEAR_DESC') {
+        return (b.paper.year || 0) - (a.paper.year || 0);
+      }
+      if (unifiedQuery.trim().toLowerCase().startsWith('citations of:')) {
+        return a.originalIndex - b.originalIndex;
+      }
+      if (b.relevanceScore !== a.relevanceScore) {
+        return b.relevanceScore - a.relevanceScore;
+      }
+      return a.originalIndex - b.originalIndex;
+    });
+
+    return scoredWithIndex.map((entry) => entry.paper);
+  }, [
+    papers,
+    unifiedQuery,
+    availableYears.length,
+    yearRange,
+    minAvailableYear,
+    maxAvailableYear,
+    yearFilter,
+    oaOnly,
+    sourceFilter,
+    sortBy
+  ]);
+
+  const filteredDriveDocs = useMemo(() => {
+    const q = (activeTab === 'results' ? unifiedQuery : driveSearch).trim().toLowerCase();
+    return driveDocs.filter((doc) => {
+      if (activeTab === 'drive') {
+        if (driveCategory !== 'ALL' && doc.category !== driveCategory) return false;
+        if (driveStateFilter !== 'ALL' && doc.state !== driveStateFilter) return false;
+      }
+      if (!q) return true;
+      return (
+        doc.title.toLowerCase().includes(q) ||
+        doc.abstract.toLowerCase().includes(q) ||
+        doc.code.toLowerCase().includes(q) ||
+        doc.category.toLowerCase().includes(q) ||
+        doc.state.toLowerCase().includes(q)
+      );
+    });
+  }, [driveDocs, activeTab, unifiedQuery, driveSearch, driveCategory, driveStateFilter]);
+
+  // Paginated Slices
+  const paginatedPapers = useMemo(
+    () => filteredPapers.slice((papersPage - 1) * ITEMS_PER_PAGE, papersPage * ITEMS_PER_PAGE),
+    [filteredPapers, papersPage]
+  );
+  const paginatedResultsDriveDocs = useMemo(
+    () =>
+      filteredDriveDocs.slice(
+        (resultsDrivePage - 1) * ITEMS_PER_PAGE,
+        resultsDrivePage * ITEMS_PER_PAGE
+      ),
+    [filteredDriveDocs, resultsDrivePage]
+  );
+  const paginatedOrcidMatches = useMemo(
+    () =>
+      unifiedOrcidMatches.slice(
+        (resultsOrcidPage - 1) * ITEMS_PER_PAGE,
+        resultsOrcidPage * ITEMS_PER_PAGE
+      ),
+    [unifiedOrcidMatches, resultsOrcidPage]
+  );
+  const paginatedDriveRepoDocs = useMemo(
+    () =>
+      filteredDriveDocs.slice(
+        (driveRepoPage - 1) * ITEMS_PER_PAGE,
+        driveRepoPage * ITEMS_PER_PAGE
+      ),
+    [filteredDriveDocs, driveRepoPage]
+  );
+  const paginatedReadingList = useMemo(
+    () =>
+      briefCart.slice(
+        (readingListPage - 1) * ITEMS_PER_PAGE,
+        readingListPage * ITEMS_PER_PAGE
+      ),
+    [briefCart, readingListPage]
+  );
+  const paginatedResearcherWorks = useMemo(
+    () =>
+      researcherWorks.slice(
+        (facultyWorksPage - 1) * ITEMS_PER_PAGE,
+        facultyWorksPage * ITEMS_PER_PAGE
+      ),
+    [researcherWorks, facultyWorksPage]
+  );
+
+  // ============================================================================
+  // RENDER HELPERS
+  // ============================================================================
+
+  const navItems = [
+    {
+      id: 'home',
+      label: 'Knowledge Search Home',
+      sublabel: 'Unified Search & Quick Overview',
+      icon: Search
+    },
+    {
+      id: 'results',
+      label: 'Search Results',
+      sublabel: `${papers.length} Federated Matches`,
+      icon: Globe
+    },
+    {
+      id: 'drive',
+      label: 'SPM-NIWAS Drive Repository',
+      sublabel: 'SOPs, Manuals & State Reports',
+      icon: HardDrive
+    },
+    {
+      id: 'brief',
+      label: 'Reading Lists',
+      sublabel: `${briefCart.length} Saved in Default List`,
+      icon: FileText,
+      badge: briefCart.length
+    },
+    {
+      id: 'faculty',
+      label: 'Faculty & Researcher Tracker',
+      sublabel: 'ORCID & OpenAlex Metrics',
+      icon: Users
+    }
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans">
+      {/* =====================================================================
+          PRINT-ONLY STYLES FOR CLEAN POLICY BRIEF EXPORT
+      ===================================================================== */}
+      <style>{`
+        @media print {
+          .no-print { display: none !important; }
+          .print-only-container {
+            box-shadow: none !important;
+            border: none !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            width: 100% !important;
+          }
+          body { background: #ffffff !important; }
+        }
+      `}</style>
+
+      {/* =====================================================================
+          TOAST NOTIFICATION BANNER
+      ===================================================================== */}
+      {toast && (
+        <div className="no-print fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-3 rounded-lg shadow-xl border bg-slate-900 text-white border-slate-700 text-sm animate-fade-in">
+          {toast.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : toast.type === 'error' ? (
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+          ) : (
+            <Info className="w-4 h-4 text-sky-400 shrink-0" />
+          )}
+          <span>{toast.message}</span>
+        </div>
+      )}
+
+      {/* =====================================================================
+          TOP INSTITUTIONAL HEADER BAR
+      ===================================================================== */}
+      <header className="no-print sticky top-0 z-30 bg-[#0B2545] text-white border-b border-[#19537d] shadow-md">
+        {/* Subtle Saffron/Gold Top Accent Strip */}
+        <div className="h-1 w-full bg-gradient-to-r from-[#D97706] via-amber-500 to-[#0D9488]" />
+        <div className="px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              className="lg:hidden p-2 rounded-lg hover:bg-white/10 transition"
+              aria-label="Toggle Menu"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+
+            <div className="w-10 h-10 rounded-lg bg-white/10 border border-white/20 flex items-center justify-center shrink-0">
+              <Building2 className="w-6 h-6 text-amber-400" />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('home')}
+              className="text-left cursor-pointer group"
+              title="Return to Knowledge Search Home"
+            >
+              <h1 className="text-base sm:text-xl font-bold tracking-tight text-white leading-tight group-hover:text-amber-200 transition">
+                SPM NIWAS <span className="text-amber-400 font-normal">|</span> Gyankosh
+              </h1>
+              <p className="text-xs sm:text-sm text-teal-200 font-medium leading-tight mt-0.5">
+                Repository and research assistant
+              </p>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {authUser.loggedIn ? (
+              <div className="relative" data-gear-account-menu>
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal((prev) => !prev)}
+                  className={`relative p-2.5 rounded-xl border text-white transition cursor-pointer flex items-center justify-center ${
+                    showSettingsModal
+                      ? 'bg-white/25 border-white/40 ring-2 ring-amber-300/40'
+                      : 'bg-white/10 hover:bg-white/20 border-white/20'
+                  }`}
+                  title="Account & Settings"
+                  aria-label="Account & Settings"
+                  aria-expanded={showSettingsModal}
+                >
+                  <Settings className="w-5 h-5 text-amber-300" />
+                  <span
+                    className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0B2545]"
+                    title="Signed in"
+                  />
+                </button>
+
+                {showSettingsModal && (
+                  <div className="absolute right-0 mt-2.5 w-72 rounded-2xl bg-white text-slate-900 shadow-2xl border border-slate-200/90 z-50">
+                    {/* Connected Pointer Arrow */}
+                    <div
+                      className="absolute -top-2 right-3.5 w-4 h-4 bg-white border-t border-l border-slate-200/90 rotate-45"
+                      aria-hidden="true"
+                    />
+
+                    <div className="relative p-4 space-y-3">
+                      {/* Profile Photo, Name, Email & Role */}
+                      <div className="flex items-center gap-3">
+                        <div className="relative shrink-0">
+                          {authUser.avatarUrl ? (
+                            <img
+                              src={authUser.avatarUrl}
+                              alt={authUser.name}
+                              className="w-12 h-12 rounded-full object-cover border border-slate-200 shadow-xs"
+                            />
+                          ) : (
+                            <div className="w-12 h-12 rounded-full bg-[#0F3D5E] text-white flex items-center justify-center text-sm font-bold shadow-xs">
+                              {(authUser.name || 'U')
+                                .split(/\s+/)
+                                .slice(0, 2)
+                                .map((n) => n[0]?.toUpperCase())
+                                .join('')}
+                            </div>
+                          )}
+                          <span
+                            className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 ring-2 ring-white"
+                            title="Online"
+                          />
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <h4 className="text-sm font-bold text-slate-900 truncate">
+                            {authUser.name}
+                          </h4>
+                          <p className="text-xs text-slate-500 truncate">
+                            {authUser.email}
+                          </p>
+                          <span className="inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 truncate max-w-full">
+                            {authUser.role === 'Logged In User' ||
+                            authUser.role === 'In-House Staff (SPM-NIWAS)'
+                              ? 'User'
+                              : authUser.role === 'Portal Admin'
+                              ? 'Admin'
+                              : authUser.role}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Bottom-Right Logout Icon Action */}
+                      <div className="pt-2 border-t border-slate-100 flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthUser((prev) => ({
+                              ...prev,
+                              loggedIn: false
+                            }));
+                            setShowSettingsModal(false);
+                            showToast('Signed out', 'info');
+                          }}
+                          className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                          title="Log out"
+                          aria-label="Log out"
+                        >
+                          <LogOut className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/20 text-slate-100 font-medium text-xs sm:text-sm transition cursor-pointer"
+              >
+                Login
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* =====================================================================
+          MAIN BODY: SEARCH WORKSPACE
+      ===================================================================== */}
+      <div className="flex-1 flex relative">
+        {/* ===================================================================
+            MAIN CONTENT AREA
+        =================================================================== */}
+        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full flex flex-col">
+          {/* -----------------------------------------------------------------
+              VIEW 0: CLEAN LANDING HOME PAGE (KNOWLEDGE SEARCH)
+          ----------------------------------------------------------------- */}
+          {activeTab === 'home' && (
+            <div className="flex-1 flex flex-col justify-center min-h-[calc(100vh-7.5rem)] w-full max-w-5xl mx-auto">
+              {/* Centered Knowledge Search Bar + Muted Repository Checkboxes */}
+              <section className="no-print flex-1 flex flex-col justify-center py-8">
+                <div className="w-full max-w-2xl mx-auto space-y-4">
+                  <div className="text-center">
+                    <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#0B2545]">
+                      Knowledge search
+                    </h2>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      executeUnifiedSearch();
+                    }}
+                    className="flex flex-col sm:flex-row gap-2 bg-white p-2 rounded-2xl border border-slate-200/90 shadow-md focus-within:border-[#0B2545]/50 focus-within:ring-4 focus-within:ring-[#0B2545]/5 transition"
+                  >
+                    <div className="relative flex-1">
+                      <Search className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={unifiedQuery}
+                        onChange={(e) => setUnifiedQuery(e.target.value)}
+                        placeholder={ROTATING_SEARCH_HINTS[searchHintIndex]}
+                        className="w-full pl-11 pr-9 py-3 rounded-xl bg-transparent focus:outline-none text-sm sm:text-base text-slate-900 placeholder:text-slate-400"
+                      />
+                      {unifiedQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUnifiedQuery('');
+                            setDriveSearch('');
+                          }}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                          aria-label="Clear search"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={isUnifiedSearching || isSearching}
+                      className="px-6 py-3 rounded-xl bg-[#0B2545] hover:bg-[#146C94] disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-xs transition cursor-pointer shrink-0"
+                    >
+                      {isUnifiedSearching || isSearching ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Search</span>
+                        </>
+                      ) : (
+                        <span>Search</span>
+                      )}
+                    </button>
+                  </form>
+
+                  {/* Muted Repository Checkboxes (All Checked by Default) */}
+                  <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 pt-0.5">
+                    {REPOSITORY_OPTIONS.map((repo) => {
+                      const checked = Boolean(selectedRepos[repo.id]);
+                      return (
+                        <label
+                          key={repo.id}
+                          className={`inline-flex items-center gap-1.5 text-xs cursor-pointer select-none transition ${
+                            checked
+                              ? 'text-slate-600 hover:text-slate-800'
+                              : 'text-slate-400 hover:text-slate-500'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleRepoSelection(repo.id)}
+                            className="w-3.5 h-3.5 rounded border-slate-300 accent-slate-500 focus:ring-0 cursor-pointer"
+                          />
+                          <span>{repo.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* -----------------------------------------------------------------
+              VIEW 1: DEDICATED SEARCH RESULTS PAGE
+          ----------------------------------------------------------------- */}
+          {activeTab === 'results' && (
+            <div className="space-y-5">
+              {/* Top Navigation & Results Filter Bar */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  {/* Top Left: Two-line Heading */}
+                  <div>
+                    <h2 className="text-xs sm:text-sm font-semibold uppercase tracking-wider text-slate-500">
+                      Search Results for
+                    </h2>
+                    <p className="text-lg sm:text-xl font-bold text-[#0F3D5E] mt-0.5 leading-snug">
+                      “{unifiedQuery}”
+                    </p>
+                  </div>
+
+                  {/* Top Right: Reading List & Back Button (retains unifiedQuery in home search box) */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('brief')}
+                      className="px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+                    >
+                      <BookmarkCheck className="w-3.5 h-3.5 text-amber-700" />
+                      <span>Reading List ({briefCart.length})</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (previousResultsSnapshot) {
+                          setUnifiedQuery(previousResultsSnapshot.query);
+                          setPapers(previousResultsSnapshot.papers);
+                          setUnifiedOrcidMatches(previousResultsSnapshot.orcidMatches);
+                          setResultsTab(previousResultsSnapshot.resultsTab);
+                          setYearFilter(previousResultsSnapshot.yearFilter);
+                          setOaOnly(previousResultsSnapshot.oaOnly);
+                          setSourceFilter(previousResultsSnapshot.sourceFilter);
+                          setSortBy(previousResultsSnapshot.sortBy);
+                          setPreviousResultsSnapshot(null);
+                        } else {
+                          setActiveTab('home');
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>Back</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Single-Line Unified Filters Strip */}
+                <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2 text-xs">
+                  <div className="inline-flex items-center gap-1 text-slate-500 font-medium mr-0.5">
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Filters:</span>
+                  </div>
+
+                  {availableYears.length >= 10 &&
+                  minAvailableYear !== null &&
+                  maxAvailableYear !== null ? (
+                    <div className="inline-flex flex-wrap items-center gap-2 px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 text-slate-700 font-medium">
+                      <span className="text-slate-600">
+                        Year:{' '}
+                        <strong>
+                          {yearRange?.min ?? minAvailableYear}–{yearRange?.max ?? maxAvailableYear}
+                        </strong>
+                      </span>
+                      <input
+                        type="range"
+                        min={minAvailableYear}
+                        max={maxAvailableYear}
+                        step={1}
+                        value={yearRange?.min ?? minAvailableYear}
+                        onChange={(e) => {
+                          const nextMin = Number(e.target.value);
+                          const currentMax = yearRange?.max ?? maxAvailableYear;
+                          setYearRange({
+                            min: Math.min(nextMin, currentMax),
+                            max: currentMax
+                          });
+                        }}
+                        aria-label="Start Year"
+                        title={`From year (${minAvailableYear}–${maxAvailableYear})`}
+                        className="w-20 accent-[#0F3D5E] cursor-pointer"
+                      />
+                      <span className="text-slate-400">to</span>
+                      <input
+                        type="range"
+                        min={minAvailableYear}
+                        max={maxAvailableYear}
+                        step={1}
+                        value={yearRange?.max ?? maxAvailableYear}
+                        onChange={(e) => {
+                          const nextMax = Number(e.target.value);
+                          const currentMin = yearRange?.min ?? minAvailableYear;
+                          setYearRange({
+                            min: currentMin,
+                            max: Math.max(nextMax, currentMin)
+                          });
+                        }}
+                        aria-label="End Year"
+                        title={`To year (${minAvailableYear}–${maxAvailableYear})`}
+                        className="w-20 accent-[#0F3D5E] cursor-pointer"
+                      />
+                      {yearRange &&
+                        (yearRange.min > minAvailableYear ||
+                          yearRange.max < maxAvailableYear) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setYearRange({ min: minAvailableYear, max: maxAvailableYear })
+                            }
+                            className="text-[11px] font-semibold text-[#146C94] hover:underline cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                    </div>
+                  ) : (
+                    <select
+                      value={yearFilter}
+                      onChange={(e) => setYearFilter(e.target.value)}
+                      aria-label="Filter by Year"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-medium cursor-pointer"
+                    >
+                      <option value="ALL">Any Year</option>
+                      {availableYears.map((yr) => (
+                        <option key={yr} value={String(yr)}>
+                          {yr}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  <select
+                    value={sourceFilter}
+                    onChange={(e) => setSourceFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-medium cursor-pointer"
+                  >
+                    <option value="ALL">All APIs</option>
+                    <option value="OpenAlex">OpenAlex</option>
+                    <option value="Crossref">Crossref</option>
+                    <option value="Semantic Scholar">Semantic Scholar</option>
+                  </select>
+
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-medium cursor-pointer"
+                  >
+                    <option value="RELEVANCE">Sort: Relevance</option>
+                    <option value="CITATIONS">Sort: Most Cited</option>
+                    <option value="YEAR_DESC">Sort: Newest First</option>
+                  </select>
+
+                  <label className="ml-auto inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={oaOnly}
+                      onChange={(e) => setOaOnly(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded accent-[#0D9488] cursor-pointer"
+                    />
+                    <span>Open Access Only</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Matching ORCID Researchers from Unified Search */}
+              {(resultsTab === 'ALL' || resultsTab === 'RESEARCHERS') &&
+                selectedRepos.orcid &&
+                unifiedOrcidMatches.length > 0 && (
+                  <div className="bg-white rounded-2xl border border-slate-200 px-5 py-4 shadow-xs">
+                    <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-800 flex items-center gap-2">
+                        <Users className="w-4 h-4 text-emerald-600" />
+                        <span>
+                          ORCID & OpenAlex Researcher Matches ({unifiedOrcidMatches.length})
+                        </span>
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('faculty')}
+                        className="text-xs font-semibold text-[#146C94] hover:underline cursor-pointer"
+                      >
+                        Open Researcher Tracker →
+                      </button>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {paginatedOrcidMatches.map((author) => (
+                        <div
+                          key={author.id}
+                          className="py-3 first:pt-3 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-slate-900 truncate">
+                              {author.name}
+                            </p>
+                            <p className="text-xs text-slate-500 truncate">
+                              {author.affiliation}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-4 text-xs shrink-0">
+                            <span className="font-medium text-slate-600">
+                              {author.worksCount} works • h-index: {author.hIndex}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReturnTabFromFaculty('results');
+                                setResearcherQuery(author.name);
+                                setOrcidInput(author.orcid || '');
+                                lookupResearcher(author.name, author.orcid || '');
+                                setActiveTab('faculty');
+                              }}
+                              className="font-bold text-[#146C94] hover:underline cursor-pointer"
+                            >
+                              View Profile →
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {renderPagination(
+                      unifiedOrcidMatches.length,
+                      resultsOrcidPage,
+                      setResultsOrcidPage
+                    )}
+                  </div>
+                )}
+
+              {/* Paper Results Continuous Stream */}
+              {(resultsTab === 'ALL' || resultsTab === 'PAPERS') &&
+                (isSearching ? (
+                  <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
+                    <Loader2 className="w-8 h-8 text-[#146C94] animate-spin mx-auto" />
+                    <p className="text-sm font-semibold text-slate-700">
+                      Aggregating & deduplicating records across OpenAlex, Crossref, and Semantic Scholar...
+                    </p>
+                  </div>
+                ) : filteredPapers.length === 0 ? (
+                  <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
+                    <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
+                    <p className="text-base font-semibold text-slate-800">
+                      No papers match current filters
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Try clearing the Open Access toggle, broadening the year range, or searching another WASH keyword.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="bg-white rounded-2xl border border-slate-200 px-5 sm:px-6 py-5 shadow-xs">
+                    <div className="divide-y divide-slate-200/80">
+                      {paginatedPapers.map((paper) => {
+                        const selected = isInBriefCart(paper.id);
+                        const expanded = Boolean(expandedAbstracts[paper.id]);
+                        return (
+                          <article
+                            key={paper.id}
+                            className={`py-5 first:pt-1 last:pb-1 transition ${
+                              selected ? 'bg-sky-50/40 -mx-3 px-3 rounded-xl' : ''
+                            }`}
+                          >
+                            <div className="space-y-1">
+                              {/* Line 1: Title */}
+                              <h3 className="text-base sm:text-[17px] font-bold text-[#0F3D5E] leading-snug">
+                                {paper.pdfUrl ? (
+                                  <a
+                                    href={paper.pdfUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="hover:underline"
+                                  >
+                                    {paper.title}
+                                  </a>
+                                ) : (
+                                  paper.title
+                                )}
+                              </h3>
+
+                              {/* Line 2: Authors */}
+                              <div className="text-xs sm:text-sm font-medium text-emerald-800">
+                                {paper.authors.map((authorName, idx) => (
+                                  <React.Fragment key={`${paper.id}-author-${idx}`}>
+                                    {idx > 0 && ', '}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setReturnTabFromFaculty('results');
+                                        setResearcherQuery(authorName);
+                                        setOrcidInput('');
+                                        lookupResearcher(authorName, '');
+                                        setActiveTab('faculty');
+                                      }}
+                                      className="hover:underline hover:text-[#0B2545] cursor-pointer text-left"
+                                      title={`View researcher profile for ${authorName}`}
+                                    >
+                                      {authorName}
+                                    </button>
+                                  </React.Fragment>
+                                ))}
+                              </div>
+
+                              {/* Line 3: Journal / Venue Name & Year */}
+                              <div className="text-xs sm:text-sm text-slate-600 flex flex-wrap items-center gap-x-1.5">
+                                <span className="italic text-slate-700">{paper.venue}</span>
+                                {paper.year && <span>({paper.year})</span>}
+                              </div>
+
+                              {/* Expandable Abstract */}
+                              <div className="pt-0.5">
+                                <p
+                                  className={`text-xs sm:text-sm text-slate-600 leading-relaxed ${
+                                    expanded ? '' : 'line-clamp-2'
+                                  }`}
+                                >
+                                  {paper.abstract}
+                                </p>
+                                {paper.abstract.length > 160 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedAbstracts((prev) => ({
+                                        ...prev,
+                                        [paper.id]: !prev[paper.id]
+                                      }))
+                                    }
+                                    className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-[#146C94] hover:underline cursor-pointer"
+                                  >
+                                    {expanded ? (
+                                      <>
+                                        <ChevronUp className="w-3.5 h-3.5" /> Show Less
+                                      </>
+                                    ) : (
+                                      <>
+                                        <ChevronDown className="w-3.5 h-3.5" /> Expand Abstract
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Lightweight Bottom Metadata & Text Action Links */}
+                              <div className="pt-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs text-slate-500">
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => executeCitedBySearch(paper)}
+                                    disabled={!paper.citations}
+                                    className={`inline-flex items-center gap-1 font-semibold transition ${
+                                      paper.citations > 0
+                                        ? 'text-[#146C94] hover:text-[#0B2545] hover:underline cursor-pointer'
+                                        : 'text-slate-500 cursor-default'
+                                    }`}
+                                    title={
+                                      paper.citations > 0
+                                        ? `View papers citing "${paper.title}"`
+                                        : 'No recorded citations yet'
+                                    }
+                                  >
+                                    <Award className="w-3.5 h-3.5 text-amber-600" />
+                                    <span>Cited by {paper.citations}</span>
+                                  </button>
+                                  <span>•</span>
+                                  <span>Source: {paper.sources.join(', ')}</span>
+                                  {paper.isOa && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="font-semibold text-emerald-700">
+                                        Open Access
+                                      </span>
+                                    </>
+                                  )}
+                                  {paper.sources.length > 1 && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="font-medium text-amber-700">
+                                        DOI Deduplicated
+                                      </span>
+                                    </>
+                                  )}
+                                  {paper.isOa && paper.pdfUrl && (
+                                    <>
+                                      <span>•</span>
+                                      <a
+                                        href={paper.pdfUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="font-medium text-[#146C94] hover:underline inline-flex items-center gap-1"
+                                        title="Open Full-Text PDF"
+                                      >
+                                        <span>[PDF]</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    </>
+                                  )}
+                                  {paper.isOa &&
+                                    paper.pdfUrl &&
+                                    paper.doi &&
+                                    !paper.pdfUrl.toLowerCase().includes(paper.doi.toLowerCase()) && (
+                                      <>
+                                        <span>•</span>
+                                        <a
+                                          href={`https://doi.org/${paper.doi}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="font-medium text-[#146C94] hover:underline inline-flex items-center gap-1"
+                                          title={`Official Journal Page (DOI: ${paper.doi})`}
+                                        >
+                                          <span>[DOI]</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </a>
+                                      </>
+                                    )}
+                                  <span>•</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCitePaper(paper);
+                                      setCitationStyle('APA');
+                                    }}
+                                    className="font-semibold text-[#146C94] hover:text-[#0B2545] hover:underline cursor-pointer"
+                                    title="Format & Copy Citation (APA, MLA, Chicago, Harvard, IEEE, BibTeX)"
+                                  >
+                                    Cite
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => toggleBriefItem(paper)}
+                                  className={`ml-auto font-semibold hover:underline cursor-pointer ${
+                                    selected ? 'text-emerald-700' : 'text-[#0F3D5E]'
+                                  }`}
+                                >
+                                  {selected ? 'Saved to Reading List' : 'Save to Reading List'}
+                                </button>
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                    {renderPagination(filteredPapers.length, papersPage, setPapersPage)}
+                  </div>
+                ))}
+            </div>
+          )}
+
+          {/* -----------------------------------------------------------------
+              VIEW 2: SPM-NIWAS GOOGLE DRIVE REPOSITORY
+          ----------------------------------------------------------------- */}
+          {activeTab === 'drive' && (
+            <div className="space-y-6">
+              {/* Google Workspace Architecture Banner */}
+              <div className="bg-gradient-to-r from-[#0F3D5E] to-[#146C94] text-white rounded-2xl p-5 sm:p-6 shadow-sm">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="space-y-1.5 max-w-3xl">
+                    <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/15 text-amber-300 text-xs font-semibold">
+                      <HardDrive className="w-3.5 h-3.5" />
+                      <span>Google Workspace Pro Connected Folder: SPM-NIWAS_Knowledge_Repository</span>
+                    </div>
+                    <h2 className="text-xl font-bold">
+                      SPM-NIWAS Internal SOPs, Training Manuals & State Compendiums
+                    </h2>
+                    <p className="text-xs sm:text-sm text-sky-100 leading-relaxed">
+                      <strong>Production Architecture:</strong> Faculty drop PDFs into the shared Google Drive folder. A read-only Google Cloud Service Account indexes file metadata & extracted text into Cloud Firestore (free tier) so state officials can search and synthesize SOPs without requiring individual Workspace logins.
+                    </p>
+                  </div>
+
+                  {canManageDriveDocs ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowAddDriveModal(true)}
+                      className="px-4 py-2.5 rounded-xl bg-[#D97706] hover:bg-amber-600 text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-2 shadow shrink-0 cursor-pointer self-start lg:self-center"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Link / Add Drive PDF</span>
+                    </button>
+                  ) : (
+                    <span className="px-3.5 py-2 rounded-xl bg-white/10 border border-white/20 text-xs font-medium text-sky-100 shrink-0 self-start lg:self-center">
+                      Read-Only State Official View
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Filter & Search Bar for Internal Repository */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm flex flex-col md:flex-row gap-3">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={driveSearch}
+                    onChange={(e) => setDriveSearch(e.target.value)}
+                    placeholder="Filter internal SOPs, manuals, or document codes..."
+                    className="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                  />
+                </div>
+
+                <select
+                  value={driveCategory}
+                  onChange={(e) => setDriveCategory(e.target.value)}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+                >
+                  <option value="ALL">All Folder Categories</option>
+                  <option value="SOPs & Guidelines">SOPs & Guidelines</option>
+                  <option value="Training Modules">Training Modules</option>
+                  <option value="State Case Studies">State Case Studies</option>
+                  <option value="Policy Advisories">Policy Advisories</option>
+                </select>
+
+                <select
+                  value={driveStateFilter}
+                  onChange={(e) => setDriveStateFilter(e.target.value)}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+                >
+                  <option value="ALL">All States / National</option>
+                  <option value="National">National</option>
+                  <option value="Odisha">Odisha</option>
+                  <option value="West Bengal">West Bengal</option>
+                  <option value="Rajasthan">Rajasthan</option>
+                  <option value="Tamil Nadu">Tamil Nadu</option>
+                </select>
+              </div>
+
+              {/* Drive Documents Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {paginatedDriveRepoDocs.map((doc) => {
+                  const selected = isInBriefCart(doc.id);
+                  return (
+                    <div
+                      key={doc.id}
+                      className={`bg-white rounded-2xl border p-5 shadow-sm flex flex-col justify-between gap-4 transition ${
+                        selected
+                          ? 'border-[#146C94] ring-1 ring-[#146C94]/30'
+                          : 'border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900">
+                            {doc.category}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-600">
+                            {doc.state} • {doc.year}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500">{doc.code}</div>
+                        <h3 className="text-base font-bold text-slate-900 leading-snug">
+                          {doc.title}
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed line-clamp-3">
+                          {doc.abstract}
+                        </p>
+                      </div>
+
+                      <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewDriveDoc(doc)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <FileCheck2 className="w-3.5 h-3.5 text-[#146C94]" />
+                          <span>Inspect Benchmarks</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => toggleBriefItem(doc)}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                            selected
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-[#0F3D5E] text-white hover:bg-[#146C94]'
+                          }`}
+                        >
+                          {selected ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Saved</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Save to Reading List</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {renderPagination(filteredDriveDocs.length, driveRepoPage, setDriveRepoPage)}
+            </div>
+          )}
+
+          {/* -----------------------------------------------------------------
+              VIEW 3: READING LISTS & POLICY BRIEF SYNTHESIS
+          ----------------------------------------------------------------- */}
+          {activeTab === 'brief' && (
+            <div className="space-y-6">
+              <div className="no-print bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-sm space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                  <div>
+                    <h2 className="text-xl font-bold text-[#0F3D5E]">
+                      Reading Lists
+                    </h2>
+                    <p className="text-sm text-slate-600">
+                      Contains default Reading List, and other saved Reading Lists.
+                    </p>
+                  </div>
+                  <span className="px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900 self-start">
+                    Default Reading List: {briefCart.length} Item(s)
+                  </span>
+                </div>
+
+                {/* Tab Header Bar: Default Reading List | My Lists + Add Button */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200">
+                  <div className="flex items-center gap-6">
+                    <button
+                      type="button"
+                      onClick={() => setActiveReadingListsTab('default')}
+                      className={`pb-2.5 text-xs sm:text-sm font-bold border-b-2 transition cursor-pointer ${
+                        activeReadingListsTab === 'default'
+                          ? 'border-[#0F3D5E] text-[#0F3D5E]'
+                          : 'border-transparent text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      Default Reading List ({briefCart.length})
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveReadingListsTab('mylists')}
+                      className={`pb-2.5 text-xs sm:text-sm font-bold border-b-2 transition cursor-pointer ${
+                        activeReadingListsTab === 'mylists'
+                          ? 'border-[#0F3D5E] text-[#0F3D5E]'
+                          : 'border-transparent text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      My Lists ({customReadingLists.length}/{MAX_CUSTOM_LISTS})
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={customReadingLists.length >= MAX_CUSTOM_LISTS}
+                    onClick={() => {
+                      if (customReadingLists.length >= MAX_CUSTOM_LISTS) {
+                        showToast(`Maximum of ${MAX_CUSTOM_LISTS} lists reached.`, 'error');
+                        return;
+                      }
+                      setNewListName('');
+                      setNewListDescription('');
+                      setShowCreateListModal(true);
+                    }}
+                    title={
+                      customReadingLists.length >= MAX_CUSTOM_LISTS
+                        ? 'Maximum of 10 lists reached'
+                        : 'Create a new reading list (max 10)'
+                    }
+                    className="mb-2 px-3 py-1.5 rounded-lg bg-[#0B2545] hover:bg-[#146C94] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>
+                      {customReadingLists.length >= MAX_CUSTOM_LISTS ? 'Max 10 Reached' : 'Add'}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Tab Content 1: Default Reading List */}
+                {activeReadingListsTab === 'default' && (
+                  <div className="space-y-3">
+                    {briefCart.length === 0 ? (
+                      <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-2">
+                        <p className="text-sm font-semibold text-slate-700">
+                          Default Reading List is currently empty
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          Use Knowledge Search or the SPM-NIWAS Drive Repository to save papers and SOPs.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl border border-slate-200 px-5 sm:px-6 py-4 bg-white">
+                        <div className="divide-y divide-slate-200/80">
+                          {paginatedReadingList.map((item) => {
+                            const isInternal = item.type === 'internal';
+                            const expanded = Boolean(expandedAbstracts[`rl-${item.id}`]);
+                            const dropdownOpen = openAddToListItemId === item.id;
+                            const assignedCount = customReadingLists.filter((l) =>
+                              l.items.some((i) => i.id === item.id)
+                            ).length;
+                            return (
+                              <article key={item.id} className="py-4 first:pt-1 last:pb-1">
+                                <div className="space-y-1">
+                                  {/* Line 1: Title + Top-Right "Add to My Lists" Dropdown */}
+                                  <div className="flex items-start justify-between gap-3">
+                                    <h3 className="text-base sm:text-[17px] font-bold text-[#0F3D5E] leading-snug">
+                                      {isInternal ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setPreviewDriveDoc(item)}
+                                          className="text-left hover:underline cursor-pointer"
+                                        >
+                                          {item.title}
+                                        </button>
+                                      ) : item.pdfUrl ? (
+                                        <a
+                                          href={item.pdfUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="hover:underline"
+                                        >
+                                          {item.title}
+                                        </a>
+                                      ) : (
+                                        item.title
+                                      )}
+                                    </h3>
+
+                                    <div className="relative shrink-0" data-add-to-list-menu>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setOpenAddToListItemId(dropdownOpen ? null : item.id)
+                                        }
+                                        className="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-[#0F3D5E] inline-flex items-center gap-1 cursor-pointer transition"
+                                      >
+                                        <Plus className="w-3.5 h-3.5 text-[#146C94]" />
+                                        <span>
+                                          Add to My Lists
+                                          {assignedCount > 0 ? ` (${assignedCount})` : ''}
+                                        </span>
+                                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                                      </button>
+
+                                      {dropdownOpen && (
+                                        <div className="absolute right-0 mt-1.5 w-64 rounded-xl bg-white border border-slate-200 shadow-xl z-20 p-2 space-y-1">
+                                          <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100">
+                                            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                                              My Lists ({customReadingLists.length}/{MAX_CUSTOM_LISTS})
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => setOpenAddToListItemId(null)}
+                                              className="p-0.5 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
+                                              aria-label="Close list menu"
+                                            >
+                                              <X className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
+
+                                          {customReadingLists.length === 0 ? (
+                                            <div className="px-2.5 py-3 text-center space-y-2">
+                                              <p className="text-xs text-slate-500">
+                                                No lists in My Lists yet.
+                                              </p>
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setOpenAddToListItemId(null);
+                                                  setNewListName('');
+                                                  setNewListDescription('');
+                                                  setShowCreateListModal(true);
+                                                }}
+                                                className="px-2.5 py-1 rounded-lg bg-[#0B2545] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                              >
+                                                <Plus className="w-3 h-3" />
+                                                <span>Create New List</span>
+                                              </button>
+                                            </div>
+                                          ) : (
+                                            <div className="max-h-52 overflow-y-auto divide-y divide-slate-100">
+                                              {customReadingLists.map((list) => {
+                                                const inList = list.items.some(
+                                                  (i) => i.id === item.id
+                                                );
+                                                return (
+                                                  <button
+                                                    key={list.id}
+                                                    type="button"
+                                                    onClick={() =>
+                                                      toggleItemInCustomList(list.id, item)
+                                                    }
+                                                    className="w-full px-2.5 py-2 text-left text-xs hover:bg-slate-50 flex items-center justify-between gap-2 rounded-lg cursor-pointer"
+                                                  >
+                                                    <span className="font-medium text-slate-800 truncate">
+                                                      {list.name}
+                                                    </span>
+                                                    {inList ? (
+                                                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 shrink-0">
+                                                        <Check className="w-3.5 h-3.5" />
+                                                        Added
+                                                      </span>
+                                                    ) : (
+                                                      <span className="text-[11px] font-semibold text-[#146C94] shrink-0">
+                                                        + Add
+                                                      </span>
+                                                    )}
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {/* Line 2: Authors */}
+                                  <div className="text-xs sm:text-sm font-medium text-emerald-800">
+                                    {(item.authors || ['SPM-NIWAS Repository']).map(
+                                      (authorName, idx) => (
+                                        <React.Fragment key={`${item.id}-author-${idx}`}>
+                                          {idx > 0 && ', '}
+                                          {isInternal ? (
+                                            <span>{authorName}</span>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setResearcherQuery(authorName);
+                                                setOrcidInput('');
+                                                lookupResearcher(authorName, '');
+                                                setActiveTab('faculty');
+                                              }}
+                                              className="hover:underline hover:text-[#0B2545] cursor-pointer text-left"
+                                              title={`View researcher profile for ${authorName}`}
+                                            >
+                                              {authorName}
+                                            </button>
+                                          )}
+                                        </React.Fragment>
+                                      )
+                                    )}
+                                  </div>
+
+                                  {/* Line 3: Journal / Venue Name & Year */}
+                                  <div className="text-xs sm:text-sm text-slate-600 flex flex-wrap items-center gap-x-1.5">
+                                    <span className="italic text-slate-700">
+                                      {item.venue || 'SPM-NIWAS Repository'}
+                                    </span>
+                                    {item.year && <span>({item.year})</span>}
+                                  </div>
+
+                                  {/* Expandable Abstract */}
+                                  {item.abstract && (
+                                    <div className="pt-0.5">
+                                      <p
+                                        className={`text-xs sm:text-sm text-slate-600 leading-relaxed ${
+                                          expanded ? '' : 'line-clamp-2'
+                                        }`}
+                                      >
+                                        {item.abstract}
+                                      </p>
+                                      {item.abstract.length > 160 && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedAbstracts((prev) => ({
+                                              ...prev,
+                                              [`rl-${item.id}`]: !prev[`rl-${item.id}`]
+                                            }))
+                                          }
+                                          className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-[#146C94] hover:underline cursor-pointer"
+                                        >
+                                          {expanded ? (
+                                            <>
+                                              <ChevronUp className="w-3.5 h-3.5" /> Show Less
+                                            </>
+                                          ) : (
+                                            <>
+                                              <ChevronDown className="w-3.5 h-3.5" /> Expand Abstract
+                                            </>
+                                          )}
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {/* Lightweight Bottom Metadata & Text Action Links */}
+                                  <div className="pt-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs text-slate-500">
+                                    {isInternal ? (
+                                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                        <span className="font-semibold text-amber-800">
+                                          {item.category}
+                                        </span>
+                                        {item.code && (
+                                          <>
+                                            <span>•</span>
+                                            <span className="font-mono text-slate-600">
+                                              {item.code}
+                                            </span>
+                                          </>
+                                        )}
+                                        {item.state && (
+                                          <>
+                                            <span>•</span>
+                                            <span>{item.state}</span>
+                                          </>
+                                        )}
+                                        <span>•</span>
+                                        <span>Source: SPM-NIWAS Drive</span>
+                                        <span>•</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setCitePaper(item);
+                                            setCitationStyle('APA');
+                                          }}
+                                          className="font-semibold text-[#146C94] hover:text-[#0B2545] hover:underline cursor-pointer"
+                                        >
+                                          Cite
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => executeCitedBySearch(item)}
+                                          disabled={!item.citations}
+                                          className={`inline-flex items-center gap-1 font-semibold transition ${
+                                            item.citations > 0
+                                              ? 'text-[#146C94] hover:text-[#0B2545] hover:underline cursor-pointer'
+                                              : 'text-slate-500 cursor-default'
+                                          }`}
+                                        >
+                                          <Award className="w-3.5 h-3.5 text-amber-600" />
+                                          <span>Cited by {item.citations ?? 0}</span>
+                                        </button>
+                                        {item.sources?.length > 0 && (
+                                          <>
+                                            <span>•</span>
+                                            <span>Source: {item.sources.join(', ')}</span>
+                                          </>
+                                        )}
+                                        {item.isOa && (
+                                          <>
+                                            <span>•</span>
+                                            <span className="font-semibold text-emerald-700">
+                                              Open Access
+                                            </span>
+                                          </>
+                                        )}
+                                        {item.sources?.length > 1 && (
+                                          <>
+                                            <span>•</span>
+                                            <span className="font-medium text-amber-700">
+                                              DOI Deduplicated
+                                            </span>
+                                          </>
+                                        )}
+                                        {item.isOa && item.pdfUrl && (
+                                          <>
+                                            <span>•</span>
+                                            <a
+                                              href={item.pdfUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="font-medium text-[#146C94] hover:underline inline-flex items-center gap-1"
+                                            >
+                                              <span>[PDF]</span>
+                                              <ExternalLink className="w-3 h-3" />
+                                            </a>
+                                          </>
+                                        )}
+                                        {item.isOa &&
+                                          item.pdfUrl &&
+                                          item.doi &&
+                                          !item.pdfUrl
+                                            .toLowerCase()
+                                            .includes(item.doi.toLowerCase()) && (
+                                            <>
+                                              <span>•</span>
+                                              <a
+                                                href={`https://doi.org/${item.doi}`}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="font-medium text-[#146C94] hover:underline inline-flex items-center gap-1"
+                                              >
+                                                <span>[DOI]</span>
+                                                <ExternalLink className="w-3 h-3" />
+                                              </a>
+                                            </>
+                                          )}
+                                        <span>•</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setCitePaper(item);
+                                            setCitationStyle('APA');
+                                          }}
+                                          className="font-semibold text-[#146C94] hover:text-[#0B2545] hover:underline cursor-pointer"
+                                        >
+                                          Cite
+                                        </button>
+                                      </div>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleBriefItem(item)}
+                                      className="ml-auto font-semibold text-rose-700 hover:underline cursor-pointer"
+                                    >
+                                      Remove from Reading List
+                                    </button>
+                                  </div>
+                                </div>
+                              </article>
+                            );
+                          })}
+                        </div>
+                        {renderPagination(briefCart.length, readingListPage, setReadingListPage)}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Tab Content 2: My Lists */}
+                {activeReadingListsTab === 'mylists' && (
+                  <div className="space-y-3">
+                    {customReadingLists.length === 0 ? (
+                      <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-1.5">
+                        <p className="text-sm font-semibold text-slate-700">
+                          No custom reading lists yet
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          Click <strong>Add</strong> above to create topic-specific reading lists.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl border border-slate-200 px-5 sm:px-6 py-4 bg-white">
+                        <div className="divide-y divide-slate-200/80">
+                          {customReadingLists.map((list) => {
+                            const isExpanded = expandedCustomListId === list.id;
+                            return (
+                              <div
+                                key={list.id}
+                                className="py-4 first:pt-1 last:pb-1 space-y-2.5"
+                              >
+                                <div className="flex items-start justify-between gap-4">
+                                  <div className="space-y-1 min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <h4 className="text-base font-bold text-[#0F3D5E] leading-snug">
+                                        {list.name}
+                                      </h4>
+                                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600">
+                                        {list.items.length} Item(s)
+                                      </span>
+                                      {list.items.length > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedCustomListId(isExpanded ? null : list.id)
+                                          }
+                                          className="text-xs font-semibold text-[#146C94] hover:underline cursor-pointer"
+                                        >
+                                          {isExpanded ? 'Hide Items' : 'View Items'}
+                                        </button>
+                                      )}
+                                    </div>
+                                    {list.description && (
+                                      <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                                        {list.description}
+                                      </p>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCustomReadingLists((prev) =>
+                                        prev.filter((item) => item.id !== list.id)
+                                      );
+                                      if (expandedCustomListId === list.id) {
+                                        setExpandedCustomListId(null);
+                                      }
+                                      showToast(`Removed reading list "${list.name}"`, 'info');
+                                    }}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer shrink-0"
+                                    title="Delete Reading List"
+                                    aria-label="Delete Reading List"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+
+                                {isExpanded && list.items.length > 0 && (
+                                  <ul className="pl-3 border-l-2 border-slate-200 space-y-2 pt-1">
+                                    {list.items.map((savedItem) => (
+                                      <li
+                                        key={savedItem.id}
+                                        className="flex items-start justify-between gap-3 text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-200/80"
+                                      >
+                                        <div className="min-w-0">
+                                          <p className="font-bold text-slate-800 leading-snug">
+                                            {savedItem.title}
+                                          </p>
+                                          <p className="text-slate-500 mt-0.5">
+                                            {(savedItem.authors || []).join(', ')}
+                                            {savedItem.year ? ` (${savedItem.year})` : ''}
+                                          </p>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            toggleItemInCustomList(list.id, savedItem)
+                                          }
+                                          className="text-rose-700 font-semibold hover:underline shrink-0 cursor-pointer"
+                                        >
+                                          Remove
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleGenerateBrief}
+                    disabled={isGeneratingBrief || briefCart.length === 0}
+                    className="px-5 py-2.5 rounded-xl bg-[#0F3D5E] hover:bg-[#146C94] disabled:opacity-50 text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    {isGeneratingBrief ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4 text-amber-300" />
+                    )}
+                    <span>Generate Structured Policy Brief</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Generated Brief Output Preview */}
+              {generatedBrief && (
+                <div className="print-only-container bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-5">
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-[#D97706]">
+                        Dr. Syama Prasad Mookerjee National Institute of Water and Sanitation
+                      </p>
+                      <h3 className="text-xl font-bold text-[#0B2545] mt-1">
+                        {generatedBrief.format}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Ref: <span className="font-mono">{generatedBrief.refNo}</span> • Date:{' '}
+                        {generatedBrief.date}
+                      </p>
+                    </div>
+
+                    <div className="no-print flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const blob = new Blob([buildMarkdownExport()], {
+                            type: 'text/markdown;charset=utf-8'
+                          });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `SPM-NIWAS-Policy-Brief-${Date.now()}.md`;
+                          a.click();
+                          URL.revokeObjectURL(url);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Markdown</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => window.print()}
+                        className="px-3 py-1.5 rounded-lg bg-[#0B2545] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Print / Save PDF</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+                    <div>
+                      <strong>Prepared For:</strong> {generatedBrief.audience}
+                    </div>
+                    <div>
+                      <strong>Policy Focus:</strong> {generatedBrief.focusQuestion}
+                    </div>
+                  </div>
+
+                  <div className="space-y-3 text-sm text-slate-700 leading-relaxed">
+                    <h4 className="font-bold text-[#0F3D5E] text-base">1. Executive Synthesis</h4>
+                    <p>
+                      This policy brief synthesizes{' '}
+                      <strong>{generatedBrief.internalSources.length} SPM-NIWAS internal SOPs/reports</strong>{' '}
+                      and{' '}
+                      <strong>{generatedBrief.externalSources.length} peer-reviewed academic studies</strong>{' '}
+                      to support evidence-led WASH implementation across states under Jal Jeevan Mission (JJM) and Swachh Bharat Mission–Grameen (SBM-G Phase II).
+                    </p>
+
+                    <h4 className="font-bold text-[#0F3D5E] text-base pt-2">
+                      2. Consolidated Evidence Base ({generatedBrief.allSources.length} Sources)
+                    </h4>
+                    <ul className="space-y-2 text-xs">
+                      {generatedBrief.allSources.map((src, i) => (
+                        <li key={src.id} className="p-3 rounded-xl border border-slate-200">
+                          <span className="font-bold text-[#0F3D5E]">
+                            [{i + 1}] {src.title}
+                          </span>{' '}
+                          <span className="text-slate-500">
+                            ({src.year || 'N.D.'} — {src.type === 'internal' ? 'SPM-NIWAS Drive' : src.venue})
+                          </span>
+                          <p className="text-slate-600 mt-1">{src.abstract}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* -----------------------------------------------------------------
+              VIEW 4: FACULTY & RESEARCHER TRACKER (ORCID + OPENALEX)
+          ----------------------------------------------------------------- */}
+          {activeTab === 'faculty' && (
+            <div className="space-y-6">
+              {/* Lookup Card */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-sm space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-xl font-bold text-[#0F3D5E]">
+                      {researcherProfile?.name || researcherQuery || 'Author'}
+                    </h2>
+                  </div>
+
+                  {returnTabFromFaculty && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetTab = returnTabFromFaculty;
+                        setReturnTabFromFaculty(null);
+                        setActiveTab(targetTab);
+                      }}
+                      className="px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <span>Back</span>
+                    </button>
+                  )}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    lookupResearcher(researcherQuery, orcidInput);
+                  }}
+                  className="grid grid-cols-1 md:grid-cols-12 gap-3"
+                >
+                  <div className="md:col-span-5">
+                    <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                      Researcher / Faculty Name
+                    </label>
+                    <input
+                      type="text"
+                      value={researcherQuery}
+                      onChange={(e) => setResearcherQuery(e.target.value)}
+                      placeholder="e.g., Ashok Gadgil or Ligy Philip"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                    />
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                      16-Digit ORCID iD (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={orcidInput}
+                      onChange={(e) => setOrcidInput(e.target.value)}
+                      placeholder="0000-0002-7523-3250"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3 flex items-end">
+                    <button
+                      type="submit"
+                      disabled={researcherLoading}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#0F3D5E] hover:bg-[#146C94] text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
+                    >
+                      {researcherLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Search className="w-4 h-4" />
+                      )}
+                      <span>Lookup Profile</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Researcher Output */}
+              {researcherLoading ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
+                  <Loader2 className="w-8 h-8 text-[#146C94] animate-spin mx-auto" />
+                  <p className="text-sm font-semibold text-slate-700">
+                    Fetching verified ORCID record & OpenAlex citation bibliometrics...
+                  </p>
+                </div>
+              ) : researcherError ? (
+                <div className="bg-white rounded-2xl border border-rose-200 p-6 text-center text-sm text-rose-700">
+                  {researcherError}
+                </div>
+              ) : (
+                researcherProfile && (
+                  <div className="space-y-5">
+                    {/* Profile Card */}
+                    <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
+                      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-5 border-b border-slate-100">
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-xl font-bold text-slate-900">
+                              {researcherProfile.name}
+                            </h3>
+                            {researcherProfile.orcid && (
+                              <a
+                                href={`https://orcid.org/${researcherProfile.orcid}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                              >
+                                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                                ORCID: {researcherProfile.orcid}
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                          <p className="text-sm font-medium text-[#146C94]">
+                            {researcherProfile.affiliation}
+                          </p>
+                          {researcherProfile.bio && (
+                            <p className="text-xs text-slate-600 max-w-3xl pt-1 leading-relaxed">
+                              {researcherProfile.bio}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Metrics Strip */}
+                        <div className="grid grid-cols-3 gap-3 shrink-0">
+                          <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                            <div className="text-lg font-bold text-[#0F3D5E]">
+                              {researcherProfile.worksCount}
+                            </div>
+                            <div className="text-[11px] font-semibold text-slate-500">Works</div>
+                          </div>
+                          <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                            <div className="text-lg font-bold text-[#0F3D5E]">
+                              {researcherProfile.citedByCount}
+                            </div>
+                            <div className="text-[11px] font-semibold text-slate-500">Citations</div>
+                          </div>
+                          <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                            <div className="text-lg font-bold text-[#D97706]">
+                              {researcherProfile.hIndex}
+                            </div>
+                            <div className="text-[11px] font-semibold text-slate-500">h-index</div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Recent Works List */}
+                      <div className="pt-5 space-y-3">
+                        <h4 className="text-sm font-bold text-[#0F3D5E]">
+                          Papers Written by {researcherProfile.name} ({researcherWorks.length})
+                        </h4>
+                        {researcherWorks.length === 0 ? (
+                          <div className="p-5 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-600">
+                            No indexed publications were returned for {researcherProfile.name}.
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {paginatedResearcherWorks.map((work) => {
+                              const selected = isInBriefCart(work.id);
+                              return (
+                                <div
+                                  key={work.id}
+                                  className="p-4 rounded-xl border border-slate-200 hover:border-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                                >
+                                  <div className="space-y-1 min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                                      <span className="font-bold text-slate-700">
+                                        {work.year || 'N.D.'}
+                                      </span>
+                                      <span className="text-slate-400">•</span>
+                                      <span className="italic text-[#146C94] truncate">
+                                        {work.venue}
+                                      </span>
+                                      <span className="text-slate-400">•</span>
+                                      <span className="font-semibold text-slate-600">
+                                        {work.citations} Citations
+                                      </span>
+                                    </div>
+                                    <p className="text-sm font-bold text-slate-900 leading-snug">
+                                      {work.title}
+                                    </p>
+                                    {work.authors?.length > 0 && (
+                                      <p className="text-xs text-emerald-800 font-medium">
+                                        {work.authors.join(', ')}
+                                      </p>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {work.pdfUrl && (
+                                      <a
+                                        href={work.pdfUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1"
+                                      >
+                                        <ExternalLink className="w-3.5 h-3.5" />
+                                        <span>DOI</span>
+                                      </a>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleBriefItem(work)}
+                                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                        selected
+                                          ? 'bg-emerald-600 text-white'
+                                          : 'bg-[#0F3D5E] text-white hover:bg-[#146C94]'
+                                      }`}
+                                    >
+                                      {selected ? (
+                                        <>
+                                          <Check className="w-3.5 h-3.5" /> Saved
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Plus className="w-3.5 h-3.5" /> Save to Reading List
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {renderPagination(
+                          researcherWorks.length,
+                          facultyWorksPage,
+                          setFacultyWorksPage
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* =====================================================================
+          CREATE NEW CUSTOM READING LIST MODAL
+      ===================================================================== */}
+      {showCreateListModal && (
+        <div
+          onClick={() => setShowCreateListModal(false)}
+          className="no-print fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleCreateReadingList}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-[#0F3D5E]">Create Reading List</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {customReadingLists.length}/{MAX_CUSTOM_LISTS} custom lists created
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateListModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                aria-label="Close create reading list modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    List Name <span className="text-rose-600">*</span>
+                  </label>
+                  <span className="text-[11px] text-slate-400">
+                    {countWords(newListName)}/8 words
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={newListName}
+                  onChange={(e) => setNewListName(limitToMaxWords(e.target.value, 8))}
+                  placeholder="e.g., FSTP Desludging & Co-Composting"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Description (Optional)
+                  </label>
+                  <span className="text-[11px] text-slate-400">
+                    {countWords(newListDescription)}/30 words
+                  </span>
+                </div>
+                <textarea
+                  rows={3}
+                  value={newListDescription}
+                  onChange={(e) =>
+                    setNewListDescription(limitToMaxWords(e.target.value, 30))
+                  }
+                  placeholder="Optional note on how this reading list will be used..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCreateListModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-[#0F3D5E] hover:bg-[#146C94] text-white text-xs font-semibold cursor-pointer"
+              >
+                Create List
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL 4: REGISTER DIALOG
+      ===================================================================== */}
+      {showRegisterModal && (
+        <div
+          onClick={() => setShowRegisterModal(false)}
+          className="no-print fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleRegisterSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+          >
+            {/* Institutional Branding Header */}
+            <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#0B2545] flex items-center justify-center shrink-0">
+                  <Building2 className="w-5 h-5 text-amber-400" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold tracking-tight text-[#0B2545] leading-tight">
+                    SPM NIWAS <span className="text-amber-500 font-normal">|</span> Gyankosh
+                  </h3>
+                  <p className="text-[11px] font-medium text-teal-700 leading-tight mt-0.5">
+                    Repository and research assistant
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRegisterModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                aria-label="Close Register dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Central Govt vs State and UT Radio */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Affiliation <span className="text-rose-600">*</span>
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                {['Central Govt', 'State and UT'].map((option) => {
+                  const selected = regGovtType === option;
+                  return (
+                    <label
+                      key={option}
+                      className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer transition ${
+                        selected
+                          ? 'border-[#0B2545] bg-[#0B2545]/5 text-[#0B2545]'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="regGovtType"
+                        value={option}
+                        checked={selected}
+                        onChange={() => {
+                          setRegGovtType(option);
+                          if (option === 'Central Govt') setRegStateUt('');
+                          setRegError('');
+                        }}
+                        className="accent-[#0B2545] cursor-pointer"
+                      />
+                      <span>{option}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* State and UT Dropdown */}
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-slate-700">
+                State and UT{' '}
+                {regGovtType === 'State and UT' && <span className="text-rose-600">*</span>}
+              </label>
+              <select
+                value={regStateUt}
+                disabled={regGovtType === 'Central Govt'}
+                onChange={(e) => {
+                  setRegStateUt(e.target.value);
+                  setRegError('');
+                }}
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-medium text-slate-700 bg-white disabled:bg-slate-100 disabled:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+              >
+                <option value="">
+                  {regGovtType === 'Central Govt'
+                    ? 'Not applicable (Central Govt)'
+                    : 'Select State or Union Territory'}
+                </option>
+                {INDIAN_STATES_AND_UTS.map((stateName) => (
+                  <option key={stateName} value={stateName}>
+                    {stateName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Name Field (First Letter Capital) */}
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-slate-700">
+                Name <span className="text-rose-600">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                value={regName}
+                onChange={(e) => {
+                  setRegName(capitalizeNameWords(e.target.value));
+                  setRegError('');
+                }}
+                placeholder="Enter full name"
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+              />
+            </div>
+
+            {/* Designation Field (First Letter Capital) */}
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-slate-700">
+                Designation <span className="text-rose-600">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                value={regDesignation}
+                onChange={(e) => {
+                  setRegDesignation(capitalizeNameWords(e.target.value));
+                  setRegError('');
+                }}
+                placeholder="Enter designation"
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+              />
+            </div>
+
+            {/* Organisation / Dept Field (First Letter Capital) */}
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-slate-700">
+                Organisation / Dept <span className="text-rose-600">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                value={regOrganisation}
+                onChange={(e) => {
+                  setRegOrganisation(capitalizeNameWords(e.target.value));
+                  setRegError('');
+                }}
+                placeholder="Enter organisation or department"
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+              />
+            </div>
+
+            {/* Mobile & Google Email on a Single Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Mobile Field (10 digits, space after 5 digits, starts with 6/7/8/9) */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Mobile <span className="text-rose-600">*</span>
+                  </label>
+                  <span className="text-[11px] text-slate-400">
+                    {regMobile.replace(/\s+/g, '').length}/10
+                  </span>
+                </div>
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  required
+                  value={regMobile}
+                  onChange={(e) => {
+                    setRegMobile(formatIndianMobile(e.target.value));
+                    setRegError('');
+                  }}
+                  placeholder="98765 43210"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                />
+                {regMobile && !isValidIndianMobile(regMobile) && (
+                  <p className="text-[10px] text-amber-700 leading-tight">
+                    10 digits starting with 6, 7, 8, or 9.
+                  </p>
+                )}
+              </div>
+
+              {/* Email Field (Google only: gmail, googlemail, or Google custom domain) */}
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Email (Google) <span className="text-rose-600">*</span>
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={regEmail}
+                  onChange={(e) => {
+                    setRegEmail(e.target.value);
+                    setRegError('');
+                  }}
+                  placeholder="name@gmail.com"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#146C94]"
+                />
+                <p className="text-[10px] text-slate-500 leading-tight">
+                  Gmail, Googlemail, or Google Workspace.
+                </p>
+              </div>
+            </div>
+
+            {regError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
+                {regError}
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRegisterModal(false);
+                  setShowSettingsModal(true);
+                }}
+                className="text-xs font-semibold text-[#146C94] hover:underline cursor-pointer"
+              >
+                ← Back to Login
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 rounded-xl bg-[#0B2545] hover:bg-[#146C94] text-white text-xs font-semibold cursor-pointer transition"
+              >
+                Register
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL 5: REGISTRATION CONFIRMATION DIALOG
+      ===================================================================== */}
+      {showRegisterSuccessModal && (
+        <div
+          onClick={() => setShowRegisterSuccessModal(false)}
+          className="no-print fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+          >
+            {/* Institutional Branding Header */}
+            <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#0B2545] flex items-center justify-center shrink-0">
+                  <Building2 className="w-5 h-5 text-amber-400" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold tracking-tight text-[#0B2545] leading-tight">
+                    SPM NIWAS <span className="text-amber-500 font-normal">|</span> Gyankosh
+                  </h3>
+                  <p className="text-[11px] font-medium text-teal-700 leading-tight mt-0.5">
+                    Repository and research assistant
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRegisterSuccessModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                aria-label="Close confirmation dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-start gap-3 pt-1">
+              <div className="w-9 h-9 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0 mt-0.5">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <h4 className="text-sm sm:text-base font-bold text-slate-900">
+                  Registration Details Captured
+                </h4>
+                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                  Your details have been captured, and the <strong>SPM-NIWAS team</strong> will get in touch with you regarding your registration details through phone and email.
+                </p>
+              </div>
+            </div>
+
+            {submittedRegDetails && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
+                <div>
+                  <span className="font-semibold text-slate-700">Name:</span>{' '}
+                  {submittedRegDetails.name}
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-700">Phone:</span>{' '}
+                  <span className="font-mono">{submittedRegDetails.mobile}</span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-700">Email:</span>{' '}
+                  {submittedRegDetails.email}
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-slate-100 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowRegisterSuccessModal(false)}
+                className="px-5 py-2 rounded-xl bg-[#0B2545] hover:bg-[#146C94] text-white text-xs font-semibold cursor-pointer transition"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL 3: LOGGED-OUT LOGIN MODAL
+      ===================================================================== */}
+      {showSettingsModal && !authUser.loggedIn && (
+        <div
+          onClick={() => setShowSettingsModal(false)}
+          className="no-print fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-5"
+          >
+            <div className="space-y-5">
+              {/* Top-Right Close Cross Button */}
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#0B2545] flex items-center justify-center shrink-0">
+                    <Building2 className="w-5 h-5 text-amber-400" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold tracking-tight text-[#0B2545] leading-tight">
+                      SPM NIWAS <span className="text-amber-500 font-normal">|</span> Gyankosh
+                    </h3>
+                    <p className="text-[11px] font-medium text-teal-700 leading-tight mt-0.5">
+                      Repository and research assistant
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal(false)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                  aria-label="Close login dialog"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* What this is & Who this is for */}
+              <p className="text-xs text-slate-600 leading-relaxed border-t border-slate-100 pt-3">
+                Unified repository for WASH SOPs, technical guidelines, and peer-reviewed research, built for SPM-NIWAS faculty, researchers, and state water &amp; sanitation officials.
+              </p>
+
+              {/* Compact Muted Login with Google Button & Right-Aligned Register Link */}
+              <div className="space-y-2.5 pt-1 flex flex-col items-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cleanName = 'Dr. R. K. Sharma';
+                    const cleanEmail = 'rk.sharma.spmniwas@gmail.com';
+                    setAuthUser({
+                      loggedIn: true,
+                      name: cleanName,
+                      email: cleanEmail,
+                      avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(
+                        cleanName
+                      )}&background=0F3D5E&color=ffffff&bold=true&size=128`,
+                      role: 'Logged In User'
+                    });
+                    setShowSettingsModal(false);
+                    showToast(`Signed in with Google as ${cleanName}`, 'success');
+                  }}
+                  className="w-full py-2 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-300/80 font-medium text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <span className="w-4 h-4 rounded-full bg-white flex items-center justify-center shrink-0">
+                    <svg className="w-3 h-3" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="#4285F4"
+                        d="M23.49 12.275c0-.85-.075-1.675-.215-2.475H12v4.69h6.445c-.28 1.49-1.125 2.755-2.395 3.605v2.995h3.875c2.265-2.085 3.565-5.16 3.565-8.815z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 24c3.24 0 5.955-1.075 7.94-2.91l-3.875-2.995c-1.075.72-2.45 1.15-4.065 1.15-3.125 0-5.77-2.11-6.715-4.945H1.28v3.09C3.255 21.31 7.31 24 12 24z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.285 14.3c-.24-.72-.38-1.49-.38-2.3s.14-1.58.38-2.3V6.61H1.28C.465 8.235 0 10.065 0 12s.465 3.765 1.28 5.39l4.005-3.09z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 4.755c1.76 0 3.34.605 4.585 1.795l3.435-3.435C17.95 1.185 15.235 0 12 0 7.31 0 3.255 2.69 1.28 6.61l4.005 3.09c.945-2.835 3.59-4.945 6.715-4.945z"
+                      />
+                    </svg>
+                  </span>
+                  <span>Log in with Google</span>
+                </button>
+
+                {/* Right-Aligned Register Text Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    setShowRegisterModal(true);
+                  }}
+                  className="text-xs font-semibold text-[#146C94] hover:text-[#0B2545] hover:underline cursor-pointer"
+                >
+                  Register
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL 2: LINK / ADD NEW DRIVE SOP MODAL
+      ===================================================================== */}
+      {showAddDriveModal && (
+        <div className="no-print fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newDriveTitle.trim()) return;
+              const newDoc = {
+                id: `drive-custom-${Date.now()}`,
+                type: 'internal',
+                category: newDriveCategory,
+                state: newDriveState,
+                title: newDriveTitle.trim(),
+                code: `SPM-NIWAS/DOC/${new Date().getFullYear()}/${driveDocs.length + 1}`,
+                year: new Date().getFullYear(),
+                authors: [authUser.name || 'SPM-NIWAS Technical Cell'],
+                venue: 'SPM-NIWAS Knowledge Repository',
+                driveFolder: 'SPM-NIWAS_Knowledge_Repository/Uploaded',
+                fileSize: '3.1 MB (PDF)',
+                lastSynced: 'Just synced',
+                abstract:
+                  newDriveAbstract.trim() ||
+                  'Internal technical reference indexed into SPM-NIWAS Knowledge Repository.',
+                keyParameters: ['Indexed via Workspace Service Account']
+              };
+              setDriveDocs((prev) => [newDoc, ...prev]);
+              setNewDriveTitle('');
+              setNewDriveAbstract('');
+              setShowAddDriveModal(false);
+              showToast('Added document to SPM-NIWAS Drive Repository', 'success');
+            }}
+            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-lg font-bold text-[#0F3D5E]">Index New Drive Document</h3>
+              <button
+                type="button"
+                onClick={() => setShowAddDriveModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Document Title *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newDriveTitle}
+                  onChange={(e) => setNewDriveTitle(e.target.value)}
+                  placeholder="e.g., SOP for Community Greywater Reuse in Coastal Blocks"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Category
+                  </label>
+                  <select
+                    value={newDriveCategory}
+                    onChange={(e) => setNewDriveCategory(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-medium bg-white"
+                  >
+                    <option value="SOPs & Guidelines">SOPs & Guidelines</option>
+                    <option value="Training Modules">Training Modules</option>
+                    <option value="State Case Studies">State Case Studies</option>
+                    <option value="Policy Advisories">Policy Advisories</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    State / Scope
+                  </label>
+                  <select
+                    value={newDriveState}
+                    onChange={(e) => setNewDriveState(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-medium bg-white"
+                  >
+                    <option value="National">National</option>
+                    <option value="Odisha">Odisha</option>
+                    <option value="West Bengal">West Bengal</option>
+                    <option value="Rajasthan">Rajasthan</option>
+                    <option value="Tamil Nadu">Tamil Nadu</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Abstract / Executive Summary
+                </label>
+                <textarea
+                  rows={3}
+                  value={newDriveAbstract}
+                  onChange={(e) => setNewDriveAbstract(e.target.value)}
+                  placeholder="Brief summary of technical guidelines and applicability..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddDriveModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-[#0F3D5E] text-white text-xs font-semibold cursor-pointer"
+              >
+                Save to Repository
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =====================================================================
+          FLOATING DESIGN-PREVIEW ROLE SWITCHER (BOTTOM-LEFT — DEV/DESIGN ONLY)
+      ===================================================================== */}
+      {showDesignRoleBar ? (
+        <div className="no-print fixed bottom-4 left-4 z-40 flex items-center gap-2 px-3 py-2 rounded-2xl bg-slate-900/95 backdrop-blur-xs text-white border border-slate-700 shadow-xl text-xs">
+          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold uppercase tracking-wider shrink-0">
+            Design View
+          </span>
+          <div className="flex items-center gap-1">
+            {[
+              { id: 'Logged Out User', short: 'Logged Out User' },
+              { id: 'Logged In User', short: 'Logged In User' },
+              { id: 'Admin', short: 'Admin' }
+            ].map((item) => {
+              const active =
+                item.id === 'Logged Out User'
+                  ? !authUser.loggedIn
+                  : authUser.loggedIn && authUser.role === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleDesignRoleSwitch(item.id)}
+                  className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer ${
+                    active
+                      ? 'bg-[#0D9488] text-white shadow-xs'
+                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  {item.short}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowDesignRoleBar(false)}
+            className="ml-1 p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            title="Hide Design Role Bar"
+            aria-label="Hide Design Role Bar"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setShowDesignRoleBar(true)}
+          className="no-print fixed bottom-4 left-4 z-40 px-2.5 py-1.5 rounded-xl bg-slate-900/85 hover:bg-slate-900 text-amber-300 border border-slate-700 text-[11px] font-semibold shadow-lg cursor-pointer"
+          title="Show Design View Role Switcher"
+        >
+          Design Role
+        </button>
+      )}
+    </div>
+  );
+}

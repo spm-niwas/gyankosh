@@ -1,0 +1,615 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated researcher or official profile with PII isolation.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the signed-in user."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified Google account email address (PII)."
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional profile avatar URL."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Logged In User", "In-House Staff (SPM-NIWAS)", "Admin"],
+          "maxLength": 40,
+          "description": "Access tier; client creation is restricted to Logged In User."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "name", "email", "avatarUrl", "role", "createdAt", "updatedAt"]
+    },
+    "SavedLiteratureItem": {
+      "title": "SavedLiteratureItem",
+      "description": "A scholarly paper or internal SPM-NIWAS Drive document saved in a reading list.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Safe Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional parent custom reading list ID."
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Original application paper or document identifier."
+        },
+        "itemType": {
+          "type": "string",
+          "enum": ["external", "internal"],
+          "description": "Source classification."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Document or paper title."
+        },
+        "authors": {
+          "type": "array",
+          "description": "Bounded list of up to 25 author names."
+        },
+        "venue": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Journal, repository, or institutional venue."
+        },
+        "year": {
+          "type": "integer",
+          "description": "Publication year or 0 if unknown."
+        },
+        "citations": {
+          "type": "integer",
+          "description": "Citation count (>= 0)."
+        },
+        "doi": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Digital Object Identifier or empty string."
+        },
+        "isOa": {
+          "type": "boolean",
+          "description": "Whether the paper is Open Access."
+        },
+        "pdfUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Direct PDF or landing URL."
+        },
+        "sources": {
+          "type": "array",
+          "description": "Bounded list of up to 15 repository source names."
+        },
+        "abstract": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Truncated abstract or executive summary."
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Drive repository category or empty string."
+        },
+        "state": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "State scope or empty string."
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Internal document code or empty string."
+        },
+        "driveFolder": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Drive folder path or empty string."
+        },
+        "driveUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "External Drive URL or empty string."
+        },
+        "fileSize": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Document file size label."
+        },
+        "lastSynced": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Sync status string."
+        },
+        "keyParameters": {
+          "type": "array",
+          "description": "Bounded list of up to 20 technical parameters."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "itemId",
+        "itemType",
+        "title",
+        "authors",
+        "venue",
+        "year",
+        "citations",
+        "doi",
+        "isOa",
+        "pdfUrl",
+        "sources",
+        "abstract",
+        "category",
+        "state",
+        "code",
+        "driveFolder",
+        "driveUrl",
+        "fileSize",
+        "lastSynced",
+        "keyParameters",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomReadingList": {
+      "title": "CustomReadingList",
+      "description": "User-created topic reading list header (items stored in subcollection).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Safe Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of list owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Name of the custom reading list."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Optional summary description."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "name", "description", "createdAt", "updatedAt"]
+    },
+    "SearchHistoryRecord": {
+      "title": "SearchHistoryRecord",
+      "description": "Saved search query and alert status for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Safe Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Search query string."
+        },
+        "exactPhrase": {
+          "type": "boolean",
+          "description": "Exact phrase toggle."
+        },
+        "booleanMode": {
+          "type": "string",
+          "enum": ["AND", "OR"],
+          "description": "Boolean operator mode."
+        },
+        "resultCount": {
+          "type": "integer",
+          "description": "Result count at last run."
+        },
+        "timestamp": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds of last search."
+        },
+        "isAlert": {
+          "type": "boolean",
+          "description": "Whether this query is saved as an alert."
+        },
+        "lastCheckedTimestamp": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds of last alert check."
+        },
+        "latestPaperIds": {
+          "type": "array",
+          "description": "Bounded list of up to 100 seen paper IDs."
+        },
+        "newCount": {
+          "type": "integer",
+          "description": "Number of new papers since last check."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "query",
+        "exactPhrase",
+        "booleanMode",
+        "resultCount",
+        "timestamp",
+        "isAlert",
+        "lastCheckedTimestamp",
+        "latestPaperIds",
+        "newCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InstitutionalDriveDoc": {
+      "title": "InstitutionalDriveDoc",
+      "description": "Admin-indexed SPM-NIWAS internal SOP, manual, or advisory document.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Safe Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of admin who indexed the document."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["internal"],
+          "description": "Fixed internal document type."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Folder category."
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "State or National scope."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Document title."
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Document reference code."
+        },
+        "year": {
+          "type": "integer",
+          "description": "Publication year."
+        },
+        "authors": {
+          "type": "array",
+          "description": "Bounded list of up to 25 authoring cells/persons."
+        },
+        "venue": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Repository venue name."
+        },
+        "driveFolder": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Folder path."
+        },
+        "driveUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Google Drive link."
+        },
+        "fileSize": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "File size string."
+        },
+        "lastSynced": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Sync status string."
+        },
+        "abstract": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Executive summary."
+        },
+        "keyParameters": {
+          "type": "array",
+          "description": "Bounded list of up to 20 technical parameters."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether the document is visible in public catalog reads."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "type",
+        "category",
+        "state",
+        "title",
+        "code",
+        "year",
+        "authors",
+        "venue",
+        "driveFolder",
+        "driveUrl",
+        "fileSize",
+        "lastSynced",
+        "abstract",
+        "keyParameters",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RegistrationRequest": {
+      "title": "RegistrationRequest",
+      "description": "Official access registration request with PII isolated to owner and admins.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Safe Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the authenticated applicant."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Applicant full name."
+        },
+        "mobile": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 15,
+          "pattern": "^[6-9][0-9\\s]{9,14}$",
+          "description": "Indian 10-digit mobile number (PII)."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 200,
+          "description": "Google email address (PII)."
+        },
+        "govtType": {
+          "type": "string",
+          "enum": ["Central Govt", "State and UT"],
+          "description": "Government affiliation."
+        },
+        "stateUt": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Selected State or UT."
+        },
+        "designation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Official designation."
+        },
+        "organisation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Department or organisation."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Review status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "mobile",
+        "email",
+        "govtType",
+        "stateUt",
+        "designation",
+        "organisation",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted admin role marker document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200,
+          "description": "Admin email."
+        }
+      },
+      "required": ["uid", "email"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profile documents."
+    },
+    "/users/{userId}/readingListItems/{itemId}": {
+      "schema": { "$ref": "#/entities/SavedLiteratureItem" },
+      "description": "Items saved in the user's Default Reading List."
+    },
+    "/users/{userId}/customLists/{listId}": {
+      "schema": { "$ref": "#/entities/CustomReadingList" },
+      "description": "User-created custom topic reading lists (max 10)."
+    },
+    "/users/{userId}/customLists/{listId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/SavedLiteratureItem" },
+      "description": "Literature items assigned to a specific custom reading list."
+    },
+    "/users/{userId}/searchHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/SearchHistoryRecord" },
+      "description": "User search history and saved research alerts."
+    },
+    "/driveDocs/{docId}": {
+      "schema": { "$ref": "#/entities/InstitutionalDriveDoc" },
+      "description": "SPM-NIWAS institutional Drive repository documents."
+    },
+    "/registrationRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/RegistrationRequest" },
+      "description": "Official portal registration requests."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin role assignment documents."
+    }
+  }
+}
